@@ -29,6 +29,7 @@ class EmailAnalysis:
     summary: str
     action_items: list[str]
     top_keywords: list[str]
+    received_at: str = ""
 
     def to_flat_dict(self) -> dict[str, object]:
         """Convert to a flat dictionary suitable for tabular display and CSV export."""
@@ -46,7 +47,13 @@ class EmailAnalyzer:
     def __init__(self, model: EmailClassifierModel | None = None):
         self.model = model if model is not None else EmailClassifierModel.load_or_train()
 
-    def analyze_email(self, subject: str, body: str, sender: str = "") -> EmailAnalysis:
+    def analyze_email(
+        self,
+        subject: str,
+        body: str,
+        sender: str = "",
+        received_at: str = "",
+    ) -> EmailAnalysis:
         """Analyze a single structured email."""
         prediction = self.model.predict(subject=subject, body=body, sender=sender)
         priority_res = assign_priority(
@@ -70,6 +77,7 @@ class EmailAnalyzer:
             summary=summary,
             action_items=action_items,
             top_keywords=prediction.top_keywords,
+            received_at=received_at.strip(),
         )
 
     def analyze_raw_text(self, raw_text: str) -> EmailAnalysis:
@@ -84,7 +92,12 @@ class EmailAnalyzer:
     def analyze_batch(self, emails: Iterable[RawEmail]) -> list[EmailAnalysis]:
         """Analyze a sequence of RawEmail objects, sorted by priority score descending."""
         results = [
-            self.analyze_email(subject=e.subject, body=e.body, sender=e.sender)
+            self.analyze_email(
+                subject=e.subject,
+                body=e.body,
+                sender=e.sender,
+                received_at=e.received_at,
+            )
             for e in emails
         ]
         results.sort(key=lambda r: (r.priority_score, r.confidence), reverse=True)

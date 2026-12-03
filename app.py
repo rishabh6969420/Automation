@@ -1,7 +1,8 @@
-"""Streamlit Dashboard for the AI-Powered Email Classifier."""
+"""Streamlit Dashboard for the AI-Powered Email Classifier with Live IMAP Inbox Sync."""
 
 from __future__ import annotations
 
+import imaplib
 import sys
 from pathlib import Path
 
@@ -15,11 +16,15 @@ if str(SRC_DIR) not in sys.path:
 
 from email_classifier import (  # noqa: E402
     CATEGORIES,
+    IMAPConfig,
+    PROVIDER_PRESETS,
     SAMPLE_EMAILS,
     EmailAnalysis,
     EmailAnalyzer,
     EmailClassifierModel,
+    fetch_emails_imap,
     get_training_dataframe,
+    list_imap_folders,
 )
 from email_classifier.model import DEFAULT_MODEL_PATH  # noqa: E402
 from email_classifier.priority import PRIORITY_LEVELS  # noqa: E402
@@ -68,7 +73,10 @@ def render_analysis_card(item: EmailAnalysis, expanded: bool = True) -> None:
             + badge_html(f"Confidence: {item.confidence * 100:.1f}%", "#1f2937"),
             unsafe_allow_html=True,
         )
-        st.caption(f"From: {item.sender}")
+        meta_parts = [f"From: {item.sender}"]
+        if item.received_at:
+            meta_parts.append(f"Received: {item.received_at}")
+        st.caption(" · ".join(meta_parts))
 
         st.markdown("**AI Summary**")
         st.info(item.summary)
@@ -109,14 +117,44 @@ def init_session_state() -> None:
         st.session_state.draft_sender = ""
     if "draft_body" not in st.session_state:
         st.session_state.draft_body = ""
+    if "imap_config" not in st.session_state:
+        st.session_state.imap_config = None
+    if "imap_folders" not in st.session_state:
+        st.session_state.imap_folders = ["INBOX"]
 
 
-def add_results(results: list[EmailAnalysis], prepend: bool = True) -> None:
-    """Store analyzed emails in session state and sort by priority score."""
-    existing: list[EmailAnalysis] = st.session_state.analyzed_emails
-    combined = (results + existing) if prepend else (existing + results)
+def add_results(results: list[EmailAnalysis], replace: bool = False) -> None:
+    """Store analyzed emails in session state and sort by priority score descending."""
+    if replace:
+        combined = list(results)
+    else:
+        combined = list(results) + list(st.session_state.analyzed_emails)
     combined.sort(key=lambda r: (r.priority_score, r.confidence), reverse=True)
     st.session_state.analyzed_emails = combined
+
+
+def sync_live_inbox(
+    analyzer: EmailAnalyzer,
+    config: IMAPConfig,
+    replace: bool = True,
+) -> tuple[bool, str]:
+    """Fetch emails via IMAP and classify/prioritize/summarize them."""
+    try:
+        raw_emails = fetch_emails_imap(config)
+    except imaplib.IMAP4.error as exc:
+        return False, f"IMAP authentication or protocol error: {exc}"
+    except Exception as exc:
+        return False, f"Could not connect to IMAP server: {exc}"
+
+    if not raw_emails:
+        filter_label = "unread " if config.unread_only else ""
+        return True, f"Connected to `{config.folder}` — no {filter_label}emails found."
+
+    results = analyzer.analyze_batch(raw_emails)
+    add_results(results, replace=replace)
+    st.session_state.latest_result = results[0]
+    st.session_state.imap_config = config
+    return True, f"Fetched and classified **{len(results)}** email(s) from `{config.folder}`."
 
 
 def main() -> None:
@@ -128,15 +166,32 @@ def main() -> None:
     init_session_state()
     analyzer = get_analyzer()
 
-    st.title("AI-Powered Email Classifier & Triage Dashboard")
+    st.title("AI-Powered Email Classifier & Live Inbox Triage")
     st.caption(
-        "Classifies emails into Spam, Important, Academic, or Personal using Scikit-learn TF-IDF, "
-        "assigns priority levels, and generates extractive summaries."
+        "Connect your email inbox via IMAP (or paste/upload emails) to classify into Spam, Important, "
+        "Academic, or Personal, assign priority levels, and generate summaries."
     )
 
     # --- Sidebar ---
     with st.sidebar:
         st.header("Inbox & Model Controls")
+
+        active_config: IMAPConfig | None = st.session_state.imap_config
+        if active_config is not None:
+            st.success(f"Connected: {active_config.username}")
+            st.caption(f"Server: {active_config.host} · Folder: {active_config.folder}")
+            if st.button("Sync Inbox Now", type="primary", width="stretch"):
+                with st.spinner("Syncing emails from your inbox..."):
+                    ok, msg = sync_live_inbox(analyzer, active_config, replace=True)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+            if st.button("Disconnect Account", width="stretch"):
+                st.session_state.imap_config = None
+                st.rerun()
+            st.divider()
+
         metrics = analyzer.model.metrics
         if metrics is not None:
             m1, m2 = st.columns(2)
@@ -153,13 +208,15 @@ def main() -> None:
 
         st.divider()
         st.subheader("Quick Demo Actions")
-        if st.button("Load Demo Inbox (8 Emails)", type="primary", width="stretch"):
+        if st.button("Load Demo Inbox (8 Emails)", width="stretch"):
             demo_results = analyzer.analyze_batch(SAMPLE_EMAILS)
             st.session_state.analyzed_emails = demo_results
+            st.session_state.latest_result = demo_results[0]
             st.success(f"Loaded and analyzed {len(demo_results)} sample emails.")
 
         if st.button("Clear Analyzed Inbox", width="stretch"):
             st.session_state.analyzed_emails = []
+            st.session_state.pop("latest_result", None)
             st.rerun()
 
         st.divider()
@@ -175,17 +232,123 @@ def main() -> None:
             default=list(PRIORITY_LEVELS),
         )
 
-    tab_analyze, tab_dashboard, tab_insights = st.tabs(
-        ["Classify & Summarize", "Triage Dashboard", "Model & TF-IDF Insights"]
+    tab_live, tab_analyze, tab_dashboard, tab_insights = st.tabs(
+        [
+            "Connect Live Inbox",
+            "Manual & Batch Input",
+            "Triage Dashboard",
+            "Model & TF-IDF Insights",
+        ]
     )
 
-    # --- Tab 1: Single & Batch Email Input ---
+    # --- Tab 1: Live IMAP Email Connection ---
+    with tab_live:
+        col_conn, col_live_preview = st.columns([1.1, 1], gap="large")
+
+        with col_conn:
+            st.subheader("Connect Your Email Account (Read-Only IMAP)")
+            st.write(
+                "Connect directly to Gmail, Outlook, Yahoo, iCloud, or any IMAP mailbox. "
+                "Your credentials stay in memory for this session only and are never saved to disk."
+            )
+
+            provider = st.selectbox(
+                "Email Provider",
+                options=list(PROVIDER_PRESETS.keys()),
+                index=0,
+            )
+            preset_host, preset_port = PROVIDER_PRESETS[provider]
+
+            c_host, c_port = st.columns([3, 1])
+            imap_host = c_host.text_input(
+                "IMAP Host",
+                value=preset_host,
+                placeholder="imap.gmail.com",
+            )
+            imap_port = int(
+                c_port.number_input("Port", min_value=1, max_value=65535, value=preset_port)
+            )
+
+            email_user = st.text_input(
+                "Email Address",
+                placeholder="you@gmail.com",
+            )
+            email_pass = st.text_input(
+                "App Password / Password",
+                type="password",
+                placeholder="16-character Google App Password (recommended)",
+            )
+
+            f_col1, f_col2 = st.columns([2, 1])
+            folder_choice = f_col1.selectbox(
+                "Mailbox Folder",
+                options=st.session_state.imap_folders,
+                index=0,
+            )
+            if f_col2.button("Load Folders", width="stretch"):
+                try:
+                    folders = list_imap_folders(imap_host, imap_port, email_user, email_pass)
+                    st.session_state.imap_folders = folders
+                    st.success(f"Found {len(folders)} folder(s).")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not list folders: {exc}")
+
+            opt1, opt2, opt3 = st.columns([1, 1, 1.4])
+            unread_only = opt1.checkbox("Unread only", value=True)
+            replace_existing = opt2.checkbox("Replace current list", value=True)
+            fetch_limit = opt3.slider("Max emails", min_value=1, max_value=50, value=15)
+
+            if st.button("Connect & Classify Inbox", type="primary", width="stretch"):
+                config = IMAPConfig(
+                    host=imap_host,
+                    port=imap_port,
+                    username=email_user,
+                    password=email_pass,
+                    folder=folder_choice,
+                    unread_only=unread_only,
+                    limit=fetch_limit,
+                )
+                with st.spinner("Connecting over TLS and classifying your emails..."):
+                    ok, msg = sync_live_inbox(analyzer, config, replace=replace_existing)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+            with st.expander("How to connect Gmail, Outlook, or Yahoo"):
+                st.markdown(
+                    """
+                    - **Gmail**: Enable 2-Step Verification on your Google Account, then create a **16-character App Password** under *Security → App passwords* and paste it above (`imap.gmail.com`, port `993`). Make sure IMAP is enabled in Gmail settings.
+                    - **Outlook / Office 365**: Use `outlook.office365.com`, port `993` (or an App Password if 2FA is enabled; note some corporate Microsoft 365 tenants restrict basic IMAP auth).
+                    - **Yahoo / iCloud**: Generate an App-Specific Password in your account security settings.
+                    - **Unread Safety**: This app opens folders with `readonly=True`, so fetching and classifying your emails will **not** mark unread emails as read.
+                    """
+                )
+
+        with col_live_preview:
+            st.subheader("Top Prioritized Email")
+            if st.session_state.analyzed_emails:
+                top_email = st.session_state.analyzed_emails[0]
+                render_analysis_card(top_email, expanded=True)
+                if len(st.session_state.analyzed_emails) > 1:
+                    st.info(
+                        f"Showing the highest-priority email out of **{len(st.session_state.analyzed_emails)}** "
+                        "analyzed emails. Open the **Triage Dashboard** tab to inspect all emails, charts, and CSV export."
+                    )
+            else:
+                st.info(
+                    "Connect your account on the left (or click **Load Demo Inbox (8 Emails)** in the sidebar) "
+                    "to classify and prioritize your inbox."
+                )
+
+    # --- Tab 2: Manual Single & Batch Email Input ---
     with tab_analyze:
         col_input, col_preview = st.columns([1.1, 1], gap="large")
 
         with col_input:
             st.subheader("Single Email Input")
-            st.write("Prefill a quick sample or enter your own email:")
+            st.write("Prefill a quick sample or enter an email manually:")
             sample_cols = st.columns(4)
             sample_by_cat = {e.category: e for e in SAMPLE_EMAILS}
             for idx, cat in enumerate(CATEGORIES):
@@ -289,19 +452,19 @@ def main() -> None:
                 latest = st.session_state.analyzed_emails[0]
             if latest is None:
                 st.info(
-                    "Submit an email on the left or click **Load Demo Inbox (8 Emails)** in the sidebar "
-                    "to see classification, priority scoring, and AI summarization."
+                    "Submit an email on the left, connect your live inbox, or click "
+                    "**Load Demo Inbox (8 Emails)** in the sidebar."
                 )
             else:
                 render_analysis_card(latest, expanded=True)
 
-    # --- Tab 2: Triage Dashboard ---
+    # --- Tab 3: Triage Dashboard ---
     with tab_dashboard:
         all_results: list[EmailAnalysis] = st.session_state.analyzed_emails
         if not all_results:
             st.info(
-                "No emails analyzed yet. Classify an email in the first tab or click "
-                "**Load Demo Inbox (8 Emails)** in the sidebar."
+                "No emails analyzed yet. Connect your inbox in **Connect Live Inbox**, submit an email in "
+                "**Manual & Batch Input**, or click **Load Demo Inbox (8 Emails)** in the sidebar."
             )
         else:
             filtered = [
@@ -310,7 +473,6 @@ def main() -> None:
                 if r.category in selected_categories and r.priority in selected_priorities
             ]
 
-            # KPI row
             k1, k2, k3, k4 = st.columns(4)
             k1.metric("Emails Shown", f"{len(filtered)} / {len(all_results)}")
             high_prio = sum(1 for r in filtered if r.priority in ("Critical", "High"))
@@ -353,6 +515,7 @@ def main() -> None:
                     "confidence_pct",
                     "subject",
                     "sender",
+                    "received_at",
                     "summary",
                     "top_keywords",
                 ]
@@ -365,6 +528,7 @@ def main() -> None:
                             "confidence_pct": "Confidence (%)",
                             "subject": "Subject",
                             "sender": "Sender",
+                            "received_at": "Received",
                             "summary": "Summary",
                             "top_keywords": "Top Keywords",
                         }
@@ -389,7 +553,7 @@ def main() -> None:
             else:
                 st.warning("No emails match the current sidebar filters.")
 
-    # --- Tab 3: Model & TF-IDF Insights ---
+    # --- Tab 4: Model & TF-IDF Insights ---
     with tab_insights:
         train_df = get_training_dataframe()
         st.subheader("Training Corpus Overview")

@@ -19,6 +19,7 @@ class RawEmail:
     body: str
     sender: str = ""
     category: str = ""
+    received_at: str = ""
 
 
 def clean_text(text: str) -> str:
