@@ -4,7 +4,7 @@ An interactive email triage application built with **Python**, **Scikit-learn**,
 
 ## Features
 
-- **Live Inbox Connection (IMAP)**: Connect directly to **Gmail**, **Outlook / Office 365**, **Yahoo Mail**, **iCloud**, or any custom IMAP server in read-only mode (`readonly=True`, preserving unread status) to fetch and classify real emails.
+- **Live & Historical Inbox Connection (IMAP)**: Connect directly to **Gmail**, **Outlook / Office 365**, **Yahoo Mail**, **iCloud**, or any custom IMAP server in read-only mode (`readonly=True`, preserving unread status) to fetch and classify **both new and old emails** (`All`, `Unread only`, or `Read / Old only`) with date-range filtering and older-batch pagination.
 - **TF-IDF + Logistic Regression Classifier**: Classifies emails into `Spam`, `Important`, `Academic`, or `Personal` with confidence scores and top contributing TF-IDF keywords.
 - **Priority Assignment Engine**: Scores emails from `0–100` (`Critical`, `High`, `Medium`, `Low`) using category priors, urgency cues, deadlines, and security signals while suppressing Spam to `Low`.
 - **Extractive Email Summarizer**: Uses sentence-level TF-IDF scoring plus positional and deadline weighting to produce concise summaries and extract action items.

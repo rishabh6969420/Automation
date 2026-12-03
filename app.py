@@ -1,9 +1,10 @@
-"""Streamlit Dashboard for the AI-Powered Email Classifier with Live IMAP Inbox Sync."""
+"""Streamlit Dashboard for the AI-Powered Email Classifier with Live & Historical IMAP Sync."""
 
 from __future__ import annotations
 
 import imaplib
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -22,7 +23,8 @@ from email_classifier import (  # noqa: E402
     EmailAnalysis,
     EmailAnalyzer,
     EmailClassifierModel,
-    fetch_emails_imap,
+    compute_date_bounds,
+    fetch_emails_with_total,
     get_training_dataframe,
     list_imap_folders,
 )
@@ -42,6 +44,22 @@ PRIORITY_COLORS = {
     "Medium": "#ca8a04",
     "Low": "#4b5563",
 }
+
+STATUS_OPTIONS = {
+    "All Emails (Old + New)": "ALL",
+    "Unread Emails Only": "UNSEEN",
+    "Read / Old Emails Only": "SEEN",
+}
+
+TIME_RANGE_OPTIONS = [
+    "All Time (Include All Old Mails)",
+    "Last 7 Days",
+    "Last 30 Days",
+    "Last 90 Days",
+    "Older than 30 Days",
+    "Older than 90 Days",
+    "Custom Date Range",
+]
 
 
 @st.cache_resource
@@ -65,7 +83,12 @@ def render_analysis_card(item: EmailAnalysis, expanded: bool = True) -> None:
     cat_color = CATEGORY_COLORS.get(item.category, "#374151")
     prio_color = PRIORITY_COLORS.get(item.priority, "#374151")
 
-    header = f"[{item.priority} · {item.priority_score}/100] [{item.category} · {item.confidence * 100:.0f}%] {item.subject}"
+    date_prefix = f"{item.received_at} · " if item.received_at else ""
+    header = (
+        f"[{item.priority} · {item.priority_score}/100] "
+        f"[{item.category} · {item.confidence * 100:.0f}%] "
+        f"{date_prefix}{item.subject}"
+    )
     with st.expander(header, expanded=expanded):
         st.markdown(
             badge_html(f"Category: {item.category}", cat_color)
@@ -121,6 +144,10 @@ def init_session_state() -> None:
         st.session_state.imap_config = None
     if "imap_folders" not in st.session_state:
         st.session_state.imap_folders = ["INBOX"]
+    if "imap_total_matching" not in st.session_state:
+        st.session_state.imap_total_matching = 0
+    if "imap_fetched_count" not in st.session_state:
+        st.session_state.imap_fetched_count = 0
 
 
 def add_results(results: list[EmailAnalysis], replace: bool = False) -> None:
@@ -128,7 +155,7 @@ def add_results(results: list[EmailAnalysis], replace: bool = False) -> None:
     if replace:
         combined = list(results)
     else:
-        combined = list(results) + list(st.session_state.analyzed_emails)
+        combined = list(st.session_state.analyzed_emails) + list(results)
     combined.sort(key=lambda r: (r.priority_score, r.confidence), reverse=True)
     st.session_state.analyzed_emails = combined
 
@@ -138,23 +165,112 @@ def sync_live_inbox(
     config: IMAPConfig,
     replace: bool = True,
 ) -> tuple[bool, str]:
-    """Fetch emails via IMAP and classify/prioritize/summarize them."""
+    """Fetch current or historical emails via IMAP and classify/prioritize/summarize them."""
     try:
-        raw_emails = fetch_emails_imap(config)
+        raw_emails, total_matching = fetch_emails_with_total(config)
     except imaplib.IMAP4.error as exc:
         return False, f"IMAP authentication or protocol error: {exc}"
     except Exception as exc:
         return False, f"Could not connect to IMAP server: {exc}"
 
+    st.session_state.imap_config = config
+    st.session_state.imap_total_matching = total_matching
+
     if not raw_emails:
-        filter_label = "unread " if config.unread_only else ""
-        return True, f"Connected to `{config.folder}` — no {filter_label}emails found."
+        if replace:
+            st.session_state.imap_fetched_count = 0
+        return True, f"Connected to `{config.folder}` — no matching emails found for the selected filters."
 
     results = analyzer.analyze_batch(raw_emails)
     add_results(results, replace=replace)
     st.session_state.latest_result = results[0]
-    st.session_state.imap_config = config
-    return True, f"Fetched and classified **{len(results)}** email(s) from `{config.folder}`."
+    if replace:
+        st.session_state.imap_fetched_count = len(results)
+    else:
+        st.session_state.imap_fetched_count = min(
+            total_matching, st.session_state.imap_fetched_count + len(results)
+        )
+    return (
+        True,
+        f"Classified **{len(results)}** email(s) from `{config.folder}` "
+        f"({st.session_state.imap_fetched_count} of {total_matching} matching emails loaded).",
+    )
+
+
+def render_connected_inbox_view(filtered: list[EmailAnalysis]) -> None:
+    """Render classified live/old emails directly inside the Connect Live Inbox tab."""
+    if not st.session_state.analyzed_emails:
+        st.info(
+            "Connect your email account on the left (or click **Load Demo Inbox (8 Emails)** in the sidebar) "
+            "to classify both new and old emails and view them right here."
+        )
+        return
+
+    total_loaded = len(st.session_state.analyzed_emails)
+    total_matching = st.session_state.imap_total_matching
+    if total_matching > 0 and st.session_state.imap_config is not None:
+        st.caption(
+            f"Loaded **{total_loaded}** classified email(s) from `{st.session_state.imap_config.folder}` "
+            f"(**{total_matching}** total matching emails in mailbox)."
+        )
+
+    # Compact category breakdown metrics
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Total Shown", len(filtered))
+    k2.metric("Important", sum(1 for r in filtered if r.category == "Important"))
+    k3.metric("Academic", sum(1 for r in filtered if r.category == "Academic"))
+    k4.metric("Personal", sum(1 for r in filtered if r.category == "Personal"))
+    k5.metric("Spam", sum(1 for r in filtered if r.category == "Spam"))
+
+    f_col1, f_col2 = st.columns([1.3, 1])
+    quick_cat = f_col1.radio(
+        "Quick Category View",
+        options=["All", *CATEGORIES],
+        horizontal=True,
+        key="live_quick_cat",
+    )
+    search_query = f_col2.text_input(
+        "Search classified emails",
+        placeholder="Filter by subject, sender, or summary...",
+        key="live_search",
+    ).strip().lower()
+
+    visible = filtered
+    if quick_cat != "All":
+        visible = [r for r in visible if r.category == quick_cat]
+    if search_query:
+        visible = [
+            r
+            for r in visible
+            if search_query in r.subject.lower()
+            or search_query in r.sender.lower()
+            or search_query in r.summary.lower()
+        ]
+
+    if not visible:
+        st.warning("No classified emails match your quick filter or search.")
+        return
+
+    table_df = pd.DataFrame(
+        [
+            {
+                "Priority": r.priority,
+                "Score": r.priority_score,
+                "Category": r.category,
+                "Conf (%)": round(r.confidence * 100, 1),
+                "Received": r.received_at,
+                "From": r.sender,
+                "Subject": r.subject,
+                "AI Summary": r.summary,
+            }
+            for r in visible
+        ]
+    )
+    st.dataframe(table_df, hide_index=True, width="stretch")
+
+    st.markdown("**Email Cards & AI Summaries**")
+    for idx, item in enumerate(visible):
+        render_analysis_card(item, expanded=(idx == 0))
 
 
 def main() -> None:
@@ -168,7 +284,7 @@ def main() -> None:
 
     st.title("AI-Powered Email Classifier & Live Inbox Triage")
     st.caption(
-        "Connect your email inbox via IMAP (or paste/upload emails) to classify into Spam, Important, "
+        "Connect your email inbox via read-only IMAP to classify new and old emails into Spam, Important, "
         "Academic, or Personal, assign priority levels, and generate summaries."
     )
 
@@ -179,16 +295,58 @@ def main() -> None:
         active_config: IMAPConfig | None = st.session_state.imap_config
         if active_config is not None:
             st.success(f"Connected: {active_config.username}")
-            st.caption(f"Server: {active_config.host} · Folder: {active_config.folder}")
-            if st.button("Sync Inbox Now", type="primary", width="stretch"):
-                with st.spinner("Syncing emails from your inbox..."):
-                    ok, msg = sync_live_inbox(analyzer, active_config, replace=True)
+            st.caption(
+                f"Server: {active_config.host} · Folder: {active_config.folder} · "
+                f"Loaded: {st.session_state.imap_fetched_count}/{st.session_state.imap_total_matching}"
+            )
+            if st.button("Sync Latest Emails", type="primary", width="stretch"):
+                latest_cfg = IMAPConfig(
+                    host=active_config.host,
+                    port=active_config.port,
+                    username=active_config.username,
+                    password=active_config.password,
+                    folder=active_config.folder,
+                    unread_only=active_config.unread_only,
+                    limit=active_config.limit,
+                    status_filter=active_config.status_filter,
+                    since_date=active_config.since_date,
+                    before_date=active_config.before_date,
+                    offset=0,
+                )
+                with st.spinner("Syncing latest emails from your inbox..."):
+                    ok, msg = sync_live_inbox(analyzer, latest_cfg, replace=True)
                 if ok:
                     st.success(msg)
                 else:
                     st.error(msg)
+
+            remaining = st.session_state.imap_total_matching - st.session_state.imap_fetched_count
+            if remaining > 0:
+                if st.button(f"Load Next {min(active_config.limit, remaining)} Older Emails", width="stretch"):
+                    older_cfg = IMAPConfig(
+                        host=active_config.host,
+                        port=active_config.port,
+                        username=active_config.username,
+                        password=active_config.password,
+                        folder=active_config.folder,
+                        unread_only=active_config.unread_only,
+                        limit=active_config.limit,
+                        status_filter=active_config.status_filter,
+                        since_date=active_config.since_date,
+                        before_date=active_config.before_date,
+                        offset=st.session_state.imap_fetched_count,
+                    )
+                    with st.spinner("Fetching older emails..."):
+                        ok, msg = sync_live_inbox(analyzer, older_cfg, replace=False)
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)
+
             if st.button("Disconnect Account", width="stretch"):
                 st.session_state.imap_config = None
+                st.session_state.imap_total_matching = 0
+                st.session_state.imap_fetched_count = 0
                 st.rerun()
             st.divider()
 
@@ -212,10 +370,14 @@ def main() -> None:
             demo_results = analyzer.analyze_batch(SAMPLE_EMAILS)
             st.session_state.analyzed_emails = demo_results
             st.session_state.latest_result = demo_results[0]
+            st.session_state.imap_total_matching = 0
+            st.session_state.imap_fetched_count = 0
             st.success(f"Loaded and analyzed {len(demo_results)} sample emails.")
 
         if st.button("Clear Analyzed Inbox", width="stretch"):
             st.session_state.analyzed_emails = []
+            st.session_state.imap_total_matching = 0
+            st.session_state.imap_fetched_count = 0
             st.session_state.pop("latest_result", None)
             st.rerun()
 
@@ -232,6 +394,12 @@ def main() -> None:
             default=list(PRIORITY_LEVELS),
         )
 
+    sidebar_filtered = [
+        r
+        for r in st.session_state.analyzed_emails
+        if r.category in selected_categories and r.priority in selected_priorities
+    ]
+
     tab_live, tab_analyze, tab_dashboard, tab_insights = st.tabs(
         [
             "Connect Live Inbox",
@@ -241,15 +409,15 @@ def main() -> None:
         ]
     )
 
-    # --- Tab 1: Live IMAP Email Connection ---
+    # --- Tab 1: Live & Historical IMAP Email Connection ---
     with tab_live:
-        col_conn, col_live_preview = st.columns([1.1, 1], gap="large")
+        col_conn, col_live_preview = st.columns([0.95, 1.35], gap="large")
 
         with col_conn:
-            st.subheader("Connect Your Email Account (Read-Only IMAP)")
+            st.subheader("Connect Your Email (New & Old Mails)")
             st.write(
-                "Connect directly to Gmail, Outlook, Yahoo, iCloud, or any IMAP mailbox. "
-                "Your credentials stay in memory for this session only and are never saved to disk."
+                "Fetch both **old (already-read)** and **unread** emails over read-only TLS IMAP. "
+                "Your credentials stay in memory for this session only."
             )
 
             provider = st.selectbox(
@@ -281,7 +449,7 @@ def main() -> None:
 
             f_col1, f_col2 = st.columns([2, 1])
             folder_choice = f_col1.selectbox(
-                "Mailbox Folder",
+                "Mailbox Folder (use [Gmail]/All Mail for archived old mails)",
                 options=st.session_state.imap_folders,
                 index=0,
             )
@@ -294,53 +462,96 @@ def main() -> None:
                 except Exception as exc:
                     st.error(f"Could not list folders: {exc}")
 
-            opt1, opt2, opt3 = st.columns([1, 1, 1.4])
-            unread_only = opt1.checkbox("Unread only", value=True)
-            replace_existing = opt2.checkbox("Replace current list", value=True)
-            fetch_limit = opt3.slider("Max emails", min_value=1, max_value=50, value=15)
+            status_label = st.selectbox(
+                "Which Emails to Classify",
+                options=list(STATUS_OPTIONS.keys()),
+                index=0,
+            )
+            status_code = STATUS_OPTIONS[status_label]
 
-            if st.button("Connect & Classify Inbox", type="primary", width="stretch"):
+            time_range = st.selectbox(
+                "Time Range",
+                options=TIME_RANGE_OPTIONS,
+                index=0,
+            )
+            since_date: date | None = None
+            before_date: date | None = None
+            if time_range == "Custom Date Range":
+                d1, d2 = st.columns(2)
+                start_d = d1.date_input("From Date", value=date.today() - timedelta(days=30))
+                end_d = d2.date_input("To Date", value=date.today())
+                since_date = start_d
+                # IMAP BEFORE is strictly < date; add 1 day so end_d is inclusive
+                before_date = end_d + timedelta(days=1)
+            else:
+                since_date, before_date = compute_date_bounds(time_range)
+
+            opt1, opt2 = st.columns([1.3, 1])
+            fetch_limit = opt1.slider("Emails per batch", min_value=5, max_value=200, value=25, step=5)
+            replace_existing = opt2.checkbox("Replace current list", value=True)
+
+            if st.button("Connect & Classify Emails", type="primary", width="stretch"):
                 config = IMAPConfig(
                     host=imap_host,
                     port=imap_port,
                     username=email_user,
                     password=email_pass,
                     folder=folder_choice,
-                    unread_only=unread_only,
+                    unread_only=(status_code == "UNSEEN"),
                     limit=fetch_limit,
+                    status_filter=status_code,
+                    since_date=since_date,
+                    before_date=before_date,
+                    offset=0,
                 )
                 with st.spinner("Connecting over TLS and classifying your emails..."):
                     ok, msg = sync_live_inbox(analyzer, config, replace=replace_existing)
                 if ok:
                     st.success(msg)
+                    st.rerun()
                 else:
                     st.error(msg)
 
-            with st.expander("How to connect Gmail, Outlook, or Yahoo"):
+            remaining = st.session_state.imap_total_matching - st.session_state.imap_fetched_count
+            if active_config is not None and remaining > 0:
+                if st.button(
+                    f"Fetch Next {min(active_config.limit, remaining)} Older Emails ({remaining} more available)",
+                    width="stretch",
+                ):
+                    older_cfg = IMAPConfig(
+                        host=active_config.host,
+                        port=active_config.port,
+                        username=active_config.username,
+                        password=active_config.password,
+                        folder=active_config.folder,
+                        unread_only=active_config.unread_only,
+                        limit=active_config.limit,
+                        status_filter=active_config.status_filter,
+                        since_date=active_config.since_date,
+                        before_date=active_config.before_date,
+                        offset=st.session_state.imap_fetched_count,
+                    )
+                    with st.spinner("Fetching older emails from your mailbox..."):
+                        ok, msg = sync_live_inbox(analyzer, older_cfg, replace=False)
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+            with st.expander("How to connect Gmail, Outlook, or Yahoo (Old + New Emails)"):
                 st.markdown(
                     """
-                    - **Gmail**: Enable 2-Step Verification on your Google Account, then create a **16-character App Password** under *Security → App passwords* and paste it above (`imap.gmail.com`, port `993`). Make sure IMAP is enabled in Gmail settings.
-                    - **Outlook / Office 365**: Use `outlook.office365.com`, port `993` (or an App Password if 2FA is enabled; note some corporate Microsoft 365 tenants restrict basic IMAP auth).
-                    - **Yahoo / iCloud**: Generate an App-Specific Password in your account security settings.
-                    - **Unread Safety**: This app opens folders with `readonly=True`, so fetching and classifying your emails will **not** mark unread emails as read.
+                    - **Old + Archived Emails**: Select **All Emails (Old + New)** (or **Read / Old Emails Only**) and pick **All Time** or a custom date range. In Gmail, click **Load Folders** and pick `[Gmail]/All Mail` to include archived mail.
+                    - **Gmail**: Enable 2-Step Verification on your Google Account, then create a **16-character App Password** under *Security → App passwords* and paste it above (`imap.gmail.com`, port `993`).
+                    - **Outlook / Office 365**: Use `outlook.office365.com`, port `993`.
+                    - **Unread Safety**: Folders open with `readonly=True`, so unread emails stay unread in your mailbox.
                     """
                 )
 
         with col_live_preview:
-            st.subheader("Top Prioritized Email")
-            if st.session_state.analyzed_emails:
-                top_email = st.session_state.analyzed_emails[0]
-                render_analysis_card(top_email, expanded=True)
-                if len(st.session_state.analyzed_emails) > 1:
-                    st.info(
-                        f"Showing the highest-priority email out of **{len(st.session_state.analyzed_emails)}** "
-                        "analyzed emails. Open the **Triage Dashboard** tab to inspect all emails, charts, and CSV export."
-                    )
-            else:
-                st.info(
-                    "Connect your account on the left (or click **Load Demo Inbox (8 Emails)** in the sidebar) "
-                    "to classify and prioritize your inbox."
-                )
+            st.subheader("Classified Inbox (Live Web View)")
+            render_connected_inbox_view(sidebar_filtered)
 
     # --- Tab 2: Manual Single & Batch Email Input ---
     with tab_analyze:
@@ -467,23 +678,21 @@ def main() -> None:
                 "**Manual & Batch Input**, or click **Load Demo Inbox (8 Emails)** in the sidebar."
             )
         else:
-            filtered = [
-                r
-                for r in all_results
-                if r.category in selected_categories and r.priority in selected_priorities
-            ]
-
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Emails Shown", f"{len(filtered)} / {len(all_results)}")
-            high_prio = sum(1 for r in filtered if r.priority in ("Critical", "High"))
+            k1.metric("Emails Shown", f"{len(sidebar_filtered)} / {len(all_results)}")
+            high_prio = sum(1 for r in sidebar_filtered if r.priority in ("Critical", "High"))
             k2.metric("Critical / High Priority", high_prio)
-            spam_count = sum(1 for r in filtered if r.category == "Spam")
+            spam_count = sum(1 for r in sidebar_filtered if r.category == "Spam")
             k3.metric("Spam Detected", spam_count)
-            avg_conf = (sum(r.confidence for r in filtered) / len(filtered) * 100) if filtered else 0.0
+            avg_conf = (
+                sum(r.confidence for r in sidebar_filtered) / len(sidebar_filtered) * 100
+                if sidebar_filtered
+                else 0.0
+            )
             k4.metric("Avg Confidence", f"{avg_conf:.1f}%")
 
-            if filtered:
-                flat_df = pd.DataFrame([r.to_flat_dict() for r in filtered])
+            if sidebar_filtered:
+                flat_df = pd.DataFrame([r.to_flat_dict() for r in sidebar_filtered])
 
                 c1, c2 = st.columns(2)
                 with c1:
@@ -548,7 +757,7 @@ def main() -> None:
                 )
 
                 st.subheader("Detailed Email Summaries")
-                for idx, item in enumerate(filtered):
+                for idx, item in enumerate(sidebar_filtered):
                     render_analysis_card(item, expanded=(idx < 2))
             else:
                 st.warning("No emails match the current sidebar filters.")

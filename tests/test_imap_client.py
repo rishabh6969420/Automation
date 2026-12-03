@@ -1,8 +1,9 @@
-"""Unit tests for the IMAP client, MIME decoding, and HTML email parsing."""
+"""Unit tests for the IMAP client, old-email date/status filters, pagination, and MIME parsing."""
 
 from __future__ import annotations
 
 import sys
+from datetime import date
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -16,9 +17,13 @@ if str(SRC_DIR) not in sys.path:
 from email_classifier import EmailAnalyzer, EmailClassifierModel  # noqa: E402
 from email_classifier.imap_client import (  # noqa: E402
     IMAPConfig,
+    build_search_criteria,
+    compute_date_bounds,
     decode_mime_header,
     extract_email_body,
     fetch_emails_imap,
+    fetch_emails_with_total,
+    format_imap_date,
     html_to_text,
     list_imap_folders,
     message_to_raw_email,
@@ -56,11 +61,11 @@ def _build_sample_mime_message(
 
 
 class _FakeIMAPServer:
-    """In-memory fake IMAP4_SSL server for deterministic unit testing."""
+    """In-memory fake IMAP4_SSL server supporting chunked fetch and search criteria."""
 
     messages_by_id: dict[bytes, bytes] = {}
     last_readonly: bool | None = None
-    last_criterion: str | None = None
+    last_criteria: tuple[str, ...] | None = None
 
     def __init__(self, host: str, port: int):
         self.host = host
@@ -80,26 +85,31 @@ class _FakeIMAPServer:
             "OK",
             [
                 b'(\\HasNoChildren) "/" "INBOX"',
-                b'(\\HasNoChildren) "/" "[Gmail]/Sent Mail"',
+                b'(\\HasNoChildren) "/" "[Gmail]/All Mail"',
             ],
         )
 
     def select(self, folder: str, readonly: bool = False) -> tuple[str, list[bytes]]:
         _FakeIMAPServer.last_readonly = readonly
-        if folder != "INBOX":
+        if folder not in ("INBOX", "[Gmail]/All Mail"):
             return ("NO", [b"Folder not found"])
         return ("OK", [str(len(self.messages_by_id)).encode()])
 
-    def search(self, charset: str | None, criterion: str) -> tuple[str, list[bytes]]:
-        _FakeIMAPServer.last_criterion = criterion
+    def search(self, charset: str | None, *criteria: str) -> tuple[str, list[bytes]]:
+        _FakeIMAPServer.last_criteria = criteria
         if not self.messages_by_id:
             return ("OK", [b""])
-        ids = b" ".join(sorted(self.messages_by_id.keys()))
+        ids = b" ".join(sorted(self.messages_by_id.keys(), key=lambda x: int(x)))
         return ("OK", [ids])
 
-    def fetch(self, msg_id: bytes, parts: str) -> tuple[str, list[tuple[bytes, bytes]]]:
-        raw = self.messages_by_id[msg_id]
-        return ("OK", [(b"1 (RFC822)", raw)])
+    def fetch(self, msg_id_spec: bytes, parts: str) -> tuple[str, list[tuple[bytes, bytes] | bytes]]:
+        requested = msg_id_spec.split(b",")
+        response: list[tuple[bytes, bytes] | bytes] = []
+        for mid in requested:
+            raw = self.messages_by_id[mid]
+            response.append((mid + b" (RFC822)", raw))
+            response.append(b")")
+        return ("OK", response)
 
     def close(self) -> tuple[str, list[bytes]]:
         self.closed = True
@@ -144,6 +154,29 @@ def test_extract_email_body_prefers_plain_and_ignores_attachments() -> None:
     assert raw_email.received_at == "2026-12-03 14:30"
 
 
+def test_search_criteria_and_date_bounds() -> None:
+    assert format_imap_date(date(2026, 11, 4)) == "04-Nov-2026"
+
+    since_7, before_7 = compute_date_bounds("Last 7 Days", reference_date=date(2026, 12, 4))
+    assert since_7 == date(2026, 11, 27)
+    assert before_7 is None
+
+    since_old, before_old = compute_date_bounds("Older than 30 Days", reference_date=date(2026, 12, 4))
+    assert since_old is None
+    assert before_old == date(2026, 11, 4)
+
+    cfg = IMAPConfig(
+        host="imap.gmail.com",
+        port=993,
+        username="u@gmail.com",
+        password="p",
+        status_filter="SEEN",
+        since_date=date(2026, 10, 1),
+        before_date=date(2026, 11, 1),
+    )
+    assert build_search_criteria(cfg) == ["SEEN", "SINCE", "01-Oct-2026", "BEFORE", "01-Nov-2026"]
+
+
 def test_fetch_emails_imap_readonly_and_classification() -> None:
     _FakeIMAPServer.messages_by_id = {
         b"1": _build_sample_mime_message(
@@ -166,7 +199,7 @@ def test_fetch_emails_imap_readonly_and_classification() -> None:
         imap_cls=_FakeIMAPServer,
     )
     assert "INBOX" in folders
-    assert "[Gmail]/Sent Mail" in folders
+    assert "[Gmail]/All Mail" in folders
 
     config = IMAPConfig(
         host="imap.gmail.com",
@@ -179,9 +212,8 @@ def test_fetch_emails_imap_readonly_and_classification() -> None:
     )
     fetched = fetch_emails_imap(config, imap_cls=_FakeIMAPServer)
     assert _FakeIMAPServer.last_readonly is True
-    assert _FakeIMAPServer.last_criterion == "UNSEEN"
+    assert _FakeIMAPServer.last_criteria == ("UNSEEN",)
     assert len(fetched) == 2
-    # Newest first (id 2 before id 1)
     assert fetched[0].subject.startswith("Security Alert")
     assert fetched[1].subject.startswith("WIN $10,000")
 
@@ -193,6 +225,46 @@ def test_fetch_emails_imap_readonly_and_classification() -> None:
     assert analyzed[0].priority in ("Critical", "High")
     assert analyzed[1].category == "Spam"
     assert analyzed[1].priority == "Low"
+
+
+def test_fetch_old_emails_pagination_with_offset() -> None:
+    _FakeIMAPServer.messages_by_id = {
+        str(i).encode(): _build_sample_mime_message(
+            subject=f"Old Email #{i}",
+            sender="friend@gmail.com",
+            plain_body=f"Dinner plans message number {i}",
+        )
+        for i in range(1, 6)
+    }
+
+    page1_cfg = IMAPConfig(
+        host="imap.gmail.com",
+        port=993,
+        username="user@gmail.com",
+        password="secret-app-pw",
+        folder="[Gmail]/All Mail",
+        status_filter="ALL",
+        limit=2,
+        offset=0,
+    )
+    page1, total = fetch_emails_with_total(page1_cfg, imap_cls=_FakeIMAPServer)
+    assert _FakeIMAPServer.last_criteria == ("ALL",)
+    assert total == 5
+    assert [e.subject for e in page1] == ["Old Email #5", "Old Email #4"]
+
+    page2_cfg = IMAPConfig(
+        host="imap.gmail.com",
+        port=993,
+        username="user@gmail.com",
+        password="secret-app-pw",
+        folder="[Gmail]/All Mail",
+        status_filter="ALL",
+        limit=2,
+        offset=2,
+    )
+    page2, total2 = fetch_emails_with_total(page2_cfg, imap_cls=_FakeIMAPServer)
+    assert total2 == 5
+    assert [e.subject for e in page2] == ["Old Email #3", "Old Email #2"]
 
 
 def test_fetch_emails_imap_validates_inputs() -> None:

@@ -1,4 +1,4 @@
-"""IMAP email client for fetching and parsing live emails from Gmail, Outlook, Yahoo, or custom servers."""
+"""IMAP email client for fetching and parsing live & historical emails over TLS."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import html
 import imaplib
 import re
 from dataclasses import dataclass
+from datetime import date, timedelta
 from email.header import decode_header
 from email.message import Message
 from email.utils import parsedate_to_datetime
@@ -22,21 +23,78 @@ PROVIDER_PRESETS: dict[str, tuple[str, int]] = {
     "Custom IMAP": ("", 993),
 }
 
+_IMAP_MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
 @dataclass(frozen=True)
 class IMAPConfig:
-    """Connection settings for fetching emails over IMAP."""
+    """Connection settings for fetching current and historical emails over IMAP."""
 
     host: str
     port: int
     username: str
     password: str
     folder: str = "INBOX"
-    unread_only: bool = True
-    limit: int = 15
+    unread_only: bool = False
+    limit: int = 25
+    status_filter: str | None = None  # "ALL", "UNSEEN", or "SEEN"
+    since_date: date | None = None
+    before_date: date | None = None
+    offset: int = 0
+
+
+def format_imap_date(value: date) -> str:
+    """Format a date as RFC 3501 DD-Mon-YYYY independent of system locale."""
+    month_abbr = _IMAP_MONTHS[value.month - 1]
+    return f"{value.day:02d}-{month_abbr}-{value.year}"
+
+
+def build_search_criteria(config: IMAPConfig) -> list[str]:
+    """Build RFC 3501 IMAP SEARCH arguments from config filters."""
+    status = (config.status_filter or ("UNSEEN" if config.unread_only else "ALL")).upper()
+    if status not in ("ALL", "UNSEEN", "SEEN"):
+        status = "ALL"
+
+    criteria: list[str] = [status]
+    if config.since_date is not None:
+        criteria.extend(["SINCE", format_imap_date(config.since_date)])
+    if config.before_date is not None:
+        # IMAP BEFORE is strictly < date; add 1 day if inclusive end date is desired by callers,
+        # or callers pass exclusive upper bound.
+        criteria.extend(["BEFORE", format_imap_date(config.before_date)])
+    return criteria
+
+
+def compute_date_bounds(preset: str, reference_date: date | None = None) -> tuple[date | None, date | None]:
+    """Return (since_date, before_date) for common UI time-range presets."""
+    today = reference_date or date.today()
+    if preset == "Last 7 Days":
+        return today - timedelta(days=7), None
+    if preset == "Last 30 Days":
+        return today - timedelta(days=30), None
+    if preset == "Last 90 Days":
+        return today - timedelta(days=90), None
+    if preset == "Older than 30 Days":
+        return None, today - timedelta(days=30)
+    if preset == "Older than 90 Days":
+        return None, today - timedelta(days=90)
+    return None, None
 
 
 def decode_mime_header(raw_value: str | None) -> str:
@@ -115,7 +173,7 @@ def extract_email_body(msg: Message) -> str:
 
 
 def format_email_date(raw_date: str | None) -> str:
-    """Format an RFC 2822 email Date header into a concise local-friendly timestamp string."""
+    """Format an RFC 2822 email Date header into a concise timestamp string."""
     if not raw_date:
         return ""
     try:
@@ -173,7 +231,6 @@ def list_imap_folders(
         folders: list[str] = []
         for item in data:
             line = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
-            # Extract the mailbox name after the delimiter
             match = re.search(r'"[^"]*"\s+"?([^"]+)"?$', line.strip())
             if match:
                 folders.append(match.group(1).strip('"'))
@@ -189,11 +246,25 @@ def list_imap_folders(
             pass
 
 
-def fetch_emails_imap(
+def _select_slice(msg_ids: list[bytes], limit: int, offset: int) -> list[bytes]:
+    """Slice newest-first message IDs with pagination offset."""
+    if not msg_ids or limit <= 0:
+        return []
+    total = len(msg_ids)
+    end = max(0, total - max(0, offset))
+    if end == 0:
+        return []
+    start = max(0, end - limit)
+    selected = msg_ids[start:end]
+    selected.reverse()
+    return selected
+
+
+def fetch_emails_with_total(
     config: IMAPConfig,
     imap_cls: Any = imaplib.IMAP4_SSL,
-) -> list[RawEmail]:
-    """Fetch recent or unread emails from an IMAP inbox in read-only mode (preserves unread flags)."""
+) -> tuple[list[RawEmail], int]:
+    """Fetch matching emails (including old/read emails) and return (emails, total_matching_count)."""
     client = _open_imap_connection(
         config.host,
         config.port,
@@ -202,35 +273,58 @@ def fetch_emails_imap(
         imap_cls=imap_cls,
     )
     try:
-        # readonly=True ensures reading emails does not mark unread messages as read.
         select_status, _ = client.select(config.folder, readonly=True)
         if select_status != "OK":
             raise RuntimeError(f"Could not open mailbox folder '{config.folder}'.")
 
-        criterion = "UNSEEN" if config.unread_only else "ALL"
-        search_status, data = client.search(None, criterion)
+        criteria = build_search_criteria(config)
+        search_status, data = client.search(None, *criteria)
         if search_status != "OK" or not data or not data[0]:
-            return []
+            return [], 0
 
         msg_ids = data[0].split()
-        recent_ids = msg_ids[-max(1, config.limit) :]
-        recent_ids.reverse()  # Newest first
+        total_matching = len(msg_ids)
+        target_ids = _select_slice(msg_ids, limit=max(1, config.limit), offset=max(0, config.offset))
 
         emails: list[RawEmail] = []
-        for msg_id in recent_ids:
-            fetch_status, msg_data = client.fetch(msg_id, "(RFC822)")
-            if fetch_status != "OK" or not msg_data:
-                continue
-            raw_bytes: bytes | None = None
-            for response_part in msg_data:
-                if isinstance(response_part, tuple) and len(response_part) >= 2:
-                    raw_bytes = response_part[1]
-                    break
-            if raw_bytes is None:
-                continue
-            parsed_msg = email.message_from_bytes(raw_bytes)
-            emails.append(message_to_raw_email(parsed_msg))
-        return emails
+        # Fetch in chunks of 20 for faster retrieval of old mail batches, with per-ID fallback.
+        chunk_size = 20
+        for idx in range(0, len(target_ids), chunk_size):
+            chunk = target_ids[idx : idx + chunk_size]
+            if len(chunk) > 1:
+                try:
+                    # Request chunk in ascending ID order so server response reverses cleanly to newest-first.
+                    ascending_chunk = list(reversed(chunk))
+                    id_set = b",".join(ascending_chunk)
+                    fetch_status, msg_data = client.fetch(id_set, "(RFC822)")
+                    if fetch_status == "OK" and msg_data:
+                        parsed_chunk: list[RawEmail] = []
+                        for response_part in msg_data:
+                            if isinstance(response_part, tuple) and len(response_part) >= 2:
+                                parsed_msg = email.message_from_bytes(response_part[1])
+                                parsed_chunk.append(message_to_raw_email(parsed_msg))
+                        if len(parsed_chunk) == len(chunk):
+                            parsed_chunk.reverse()
+                            emails.extend(parsed_chunk)
+                            continue
+                except Exception:
+                    pass
+
+            for msg_id in chunk:
+                fetch_status, msg_data = client.fetch(msg_id, "(RFC822)")
+                if fetch_status != "OK" or not msg_data:
+                    continue
+                raw_bytes: bytes | None = None
+                for response_part in msg_data:
+                    if isinstance(response_part, tuple) and len(response_part) >= 2:
+                        raw_bytes = response_part[1]
+                        break
+                if raw_bytes is None:
+                    continue
+                parsed_msg = email.message_from_bytes(raw_bytes)
+                emails.append(message_to_raw_email(parsed_msg))
+
+        return emails, total_matching
     finally:
         try:
             client.close()
@@ -240,3 +334,12 @@ def fetch_emails_imap(
             client.logout()
         except Exception:
             pass
+
+
+def fetch_emails_imap(
+    config: IMAPConfig,
+    imap_cls: Any = imaplib.IMAP4_SSL,
+) -> list[RawEmail]:
+    """Fetch matching emails from an IMAP inbox in read-only mode (preserves unread flags)."""
+    emails, _ = fetch_emails_with_total(config, imap_cls=imap_cls)
+    return emails
