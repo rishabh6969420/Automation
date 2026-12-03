@@ -1,0 +1,5 @@
+subject,sender,body
+"Critical: Production API SSL certificate expires in 24 hours",alerts@cloudflare.com,"Automatic renewal failed for api.production.io. Update the DNS TXT record and trigger manual renewal today to avoid HTTPS downtime for customers."
+"STAT 412 Homework 5 & Office Hours Update",prof.garcia@university.edu,"Homework 5 on Bayesian regression is due Thursday at 11:59 PM on Gradescope. TA office hours are moved to Room 304 tomorrow from 2 PM to 4 PM."
+"WIN A FREE $2,500 SHOPPING SPREE TODAY!",promo@lucky-prize-deals.xyz,"Congratulations! You were selected to receive a $2,500 retail voucher. Click here now and enter your credit card for $1 verification fee before midnight!"
+"Weekend coffee & catch-up?",maya.lin@gmail.com,"Hey! Are you free Sunday morning around 10:30 AM? Thought we could grab coffee near the park and walk around the farmer's market."
