@@ -168,8 +168,8 @@ def partition_emails_for_auto_trash(
 class AutoTrashRuleStore:
     """JSON-backed persistence for unsubscribed/auto-trash sender rules."""
 
-    def __init__(self, path: Path | str = DEFAULT_RULES_PATH):
-        self.path = Path(path)
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path) if path is not None else DEFAULT_RULES_PATH
 
     def _read_raw(self) -> dict[str, dict[str, str]]:
         if not self.path.exists():

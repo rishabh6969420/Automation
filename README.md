@@ -1,6 +1,6 @@
-# AI-Powered Email Classifier
+# Email Classifier
 
-An interactive email triage application built with **Python**, **Scikit-learn**, **TF-IDF**, and **Streamlit** that connects directly to your email inbox via **read-only IMAP** (or accepts manual/CSV input), classifies emails into **Spam**, **Important**, **Academic**, or **Personal**, assigns **Priority Levels** (`Critical`, `High`, `Medium`, `Low`), generates **extractive summaries** with action items, and visualizes results on an interactive dashboard.
+An interactive email triage application built with **Python**, **Scikit-learn**, **TF-IDF**, and **Streamlit** that connects directly to your email inbox via **read-only IMAP** (or accepts manual/CSV input), classifies emails into **Spam**, **Important**, **Academic**, or **Personal**, assigns **Priority Levels** (`Critical`, `High`, `Medium`, `Low`), generates **extractive summaries** with action items, and manages **Subscriptions & Auto-Trash** (keeping OTP/code emails safe).
 
 ## Features
 

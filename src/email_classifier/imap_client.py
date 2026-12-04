@@ -426,7 +426,7 @@ def fetch_emails_with_total(
                 try:
                     ascending_chunk = list(reversed(chunk))
                     uid_set = b",".join(ascending_chunk)
-                    fetch_status, msg_data = client.uid("FETCH", uid_set, "(RFC822)")
+                    fetch_status, msg_data = client.uid("FETCH", uid_set, "(UID RFC822)")
                     if fetch_status == "OK" and msg_data:
                         parsed_chunk: list[RawEmail] = []
                         chunk_pos = 0
@@ -450,7 +450,7 @@ def fetch_emails_with_total(
 
             for msg_uid in chunk:
                 uid_ascii = msg_uid.decode("ascii")
-                fetch_status, msg_data = client.uid("FETCH", msg_uid, "(RFC822)")
+                fetch_status, msg_data = client.uid("FETCH", msg_uid, "(UID RFC822)")
                 if fetch_status != "OK" or not msg_data:
                     continue
                 raw_bytes: bytes | None = None
@@ -522,7 +522,7 @@ def fetch_sender_emails_imap(
             if len(chunk) > 1:
                 try:
                     uid_set = b",".join(chunk)
-                    fetch_status, msg_data = client.uid("FETCH", uid_set, "(RFC822)")
+                    fetch_status, msg_data = client.uid("FETCH", uid_set, "(UID RFC822)")
                     if fetch_status == "OK" and msg_data:
                         parsed_chunk: list[RawEmail] = []
                         chunk_pos = 0
@@ -543,7 +543,7 @@ def fetch_sender_emails_imap(
 
             for msg_uid in chunk:
                 uid_ascii = msg_uid.decode("ascii")
-                fetch_status, msg_data = client.uid("FETCH", msg_uid, "(RFC822)")
+                fetch_status, msg_data = client.uid("FETCH", msg_uid, "(UID RFC822)")
                 if fetch_status != "OK" or not msg_data:
                     continue
                 for response_part in msg_data:
@@ -587,20 +587,33 @@ def move_uids_to_trash(
         if select_status != "OK":
             raise RuntimeError(f"Could not open '{config.folder}' in read-write mode.")
 
-        # Skip COPY if already in Trash; just delete if user is running from Trash.
+        # Skip COPY/MOVE if already in Trash; just delete if user is running from Trash.
         already_in_trash = config.folder.strip().lower() == trash_folder.strip().lower()
         uid_set = ",".join(clean_uids)
 
         if not already_in_trash:
-            copy_status, _ = client.uid("COPY", uid_set, _quote_mailbox(trash_folder))
-            if copy_status != "OK":
-                raise RuntimeError(f"Failed to copy messages to '{trash_folder}'.")
+            moved_via_move = False
+            try:
+                move_status, _ = client.uid("MOVE", uid_set, _quote_mailbox(trash_folder))
+                if move_status == "OK":
+                    moved_via_move = True
+            except Exception:
+                moved_via_move = False
 
-        store_status, _ = client.uid("STORE", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
-        if store_status != "OK":
-            raise RuntimeError("Failed to mark moved messages for deletion.")
+            if not moved_via_move:
+                copy_status, _ = client.uid("COPY", uid_set, _quote_mailbox(trash_folder))
+                if copy_status != "OK":
+                    raise RuntimeError(f"Failed to move or copy messages to '{trash_folder}'.")
+                store_status, _ = client.uid("STORE", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
+                if store_status != "OK":
+                    raise RuntimeError("Failed to mark moved messages for deletion.")
+                client.expunge()
+        else:
+            store_status, _ = client.uid("STORE", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
+            if store_status != "OK":
+                raise RuntimeError("Failed to mark messages for deletion.")
+            client.expunge()
 
-        client.expunge()
         return len(clean_uids), trash_folder
     finally:
         try:

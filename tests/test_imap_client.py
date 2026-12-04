@@ -356,6 +356,42 @@ def test_move_uids_to_trash_and_fetch_sender_emails() -> None:
     assert b"101" not in _FakeIMAPServer.messages_by_uid
 
 
+def test_move_uids_to_trash_uses_uid_move_when_supported() -> None:
+    class _MoveSupportedIMAP(_FakeIMAPServer):
+        moved_via_uid_move: list[tuple[str, str]] = []
+
+        def uid(self, command: str, *args: object) -> tuple[str, list[object]]:
+            if command.upper() == "MOVE":
+                uid_set = str(args[0])
+                dest = str(args[1]).strip('"')
+                for uid in uid_set.split(","):
+                    _MoveSupportedIMAP.moved_via_uid_move.append((uid, dest))
+                    self.messages_by_uid.pop(uid.encode("ascii"), None)
+                return ("OK", [b"Moved"])
+            return super().uid(command, *args)
+
+    _MoveSupportedIMAP.moved_via_uid_move = []
+    _MoveSupportedIMAP.messages_by_uid = {
+        b"301": _build_sample_mime_message(
+            subject="Promo Blast",
+            sender="promo@brand.com",
+            plain_body="Buy now!",
+        )
+    }
+    cfg = IMAPConfig(
+        host="imap.gmail.com",
+        port=993,
+        username="user@gmail.com",
+        password="secret-app-pw",
+        folder="INBOX",
+    )
+    moved, trash_folder = move_uids_to_trash(cfg, ["301"], imap_cls=_MoveSupportedIMAP)
+    assert moved == 1
+    assert trash_folder == "[Gmail]/Bin"
+    assert _MoveSupportedIMAP.moved_via_uid_move == [("301", "[Gmail]/Bin")]
+    assert b"301" not in _MoveSupportedIMAP.messages_by_uid
+
+
 def test_fetch_emails_imap_validates_inputs() -> None:
     bad_cfg = IMAPConfig(
         host="",
