@@ -1,4 +1,4 @@
-"""IMAP email client for fetching and parsing live & historical emails over TLS."""
+"""IMAP email client for fetching, parsing subscriptions, and trashing non-OTP emails over TLS."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from email.header import decode_header
 from email.message import Message
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 from typing import Any
 
 from .data import RawEmail, clean_text
@@ -40,11 +40,24 @@ _IMAP_MONTHS = (
 
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
+_ANGLE_URL_RE = re.compile(r"<([^>]+)>")
+_HTML_UNSUB_LINK_RE = re.compile(
+    r"""href\s*=\s*["'](https?://[^"']*?(?:unsub|opt[-_]?out|preferences|manage[-_]?sub)[^"']*)["']""",
+    re.IGNORECASE,
+)
+_TEXT_UNSUB_URL_RE = re.compile(
+    r"(https?://\S*(?:unsub|opt[-_]?out|preferences)\S*)",
+    re.IGNORECASE,
+)
+_BODY_SUB_CUE_RE = re.compile(
+    r"\b(unsubscribe|opt out|manage your preferences|email preferences|subscription preferences)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
 class IMAPConfig:
-    """Connection settings for fetching current and historical emails over IMAP."""
+    """Connection settings for fetching and managing emails over IMAP."""
 
     host: str
     port: int
@@ -57,6 +70,19 @@ class IMAPConfig:
     since_date: date | None = None
     before_date: date | None = None
     offset: int = 0
+
+
+def _quote_mailbox(folder: str) -> str:
+    """Quote IMAP mailbox names containing spaces or special characters."""
+    cleaned = folder.strip()
+    if not cleaned:
+        return "INBOX"
+    if cleaned.startswith('"') and cleaned.endswith('"'):
+        return cleaned
+    if any(ch in cleaned for ch in (" ", "[", "]", "&", "(", ")")):
+        escaped = cleaned.replace('"', '\\"')
+        return f'"{escaped}"'
+    return cleaned
 
 
 def format_imap_date(value: date) -> str:
@@ -75,8 +101,6 @@ def build_search_criteria(config: IMAPConfig) -> list[str]:
     if config.since_date is not None:
         criteria.extend(["SINCE", format_imap_date(config.since_date)])
     if config.before_date is not None:
-        # IMAP BEFORE is strictly < date; add 1 day if inclusive end date is desired by callers,
-        # or callers pass exclusive upper bound.
         criteria.extend(["BEFORE", format_imap_date(config.before_date)])
     return criteria
 
@@ -137,17 +161,18 @@ def _decode_part_payload(part: Message) -> str:
         return payload.decode("utf-8", errors="replace")
 
 
-def extract_email_body(msg: Message) -> str:
-    """Extract the best plain-text body from a MIME email message, falling back to stripped HTML."""
+def _extract_bodies(msg: Message) -> tuple[str, str]:
+    """Return (plain_text_body, raw_html_body) from a MIME email message."""
     if not msg.is_multipart():
         content_type = msg.get_content_type()
         decoded = _decode_part_payload(msg)
         if content_type == "text/html":
-            return html_to_text(decoded)
-        return decoded.strip()
+            return html_to_text(decoded), decoded
+        return decoded.strip(), ""
 
     plain_parts: list[str] = []
-    html_parts: list[str] = []
+    html_text_parts: list[str] = []
+    raw_html_parts: list[str] = []
 
     for part in msg.walk():
         if part.is_multipart():
@@ -161,15 +186,24 @@ def extract_email_body(msg: Message) -> str:
             if text:
                 plain_parts.append(text)
         elif ctype == "text/html":
-            text = html_to_text(_decode_part_payload(part))
+            raw_html = _decode_part_payload(part)
+            raw_html_parts.append(raw_html)
+            text = html_to_text(raw_html)
             if text:
-                html_parts.append(text)
+                html_text_parts.append(text)
 
+    combined_html = "\n".join(raw_html_parts)
     if plain_parts:
-        return "\n\n".join(plain_parts)
-    if html_parts:
-        return "\n\n".join(html_parts)
-    return ""
+        return "\n\n".join(plain_parts), combined_html
+    if html_text_parts:
+        return "\n\n".join(html_text_parts), combined_html
+    return "", combined_html
+
+
+def extract_email_body(msg: Message) -> str:
+    """Extract the best plain-text body from a MIME email message, falling back to stripped HTML."""
+    plain, _ = _extract_bodies(msg)
+    return plain
 
 
 def format_email_date(raw_date: str | None) -> str:
@@ -183,17 +217,81 @@ def format_email_date(raw_date: str | None) -> str:
         return clean_text(raw_date)
 
 
-def message_to_raw_email(msg: Message) -> RawEmail:
-    """Convert a parsed email.message.Message into a RawEmail object."""
+def extract_subscription_metadata(
+    msg: Message,
+    plain_body: str,
+    raw_html: str,
+) -> tuple[bool, str, str, bool]:
+    """Detect if an email is from a subscription/app mailing list and extract unsubscribe targets."""
+    list_unsub = decode_mime_header(msg.get("List-Unsubscribe"))
+    list_unsub_post = decode_mime_header(msg.get("List-Unsubscribe-Post"))
+    list_id = decode_mime_header(msg.get("List-Id"))
+    precedence = decode_mime_header(msg.get("Precedence")).lower()
+
+    unsub_url = ""
+    unsub_mailto = ""
+
+    if list_unsub:
+        targets = _ANGLE_URL_RE.findall(list_unsub)
+        if not targets:
+            targets = [t.strip() for t in list_unsub.split(",")]
+        for target in targets:
+            lower = target.strip().lower()
+            if lower.startswith(("http://", "https://")) and not unsub_url:
+                unsub_url = target.strip()
+            elif lower.startswith("mailto:") and not unsub_mailto:
+                unsub_mailto = target.strip()[7:].split("?")[0].strip()
+
+    if not unsub_url and raw_html:
+        match = _HTML_UNSUB_LINK_RE.search(raw_html)
+        if match:
+            unsub_url = html.unescape(match.group(1)).strip()
+
+    if not unsub_url and plain_body:
+        match = _TEXT_UNSUB_URL_RE.search(plain_body)
+        if match:
+            unsub_url = match.group(1).rstrip(").,>").strip()
+
+    one_click = bool(
+        unsub_url.lower().startswith("https://")
+        and "one-click" in list_unsub_post.lower()
+    )
+    has_body_cue = bool(_BODY_SUB_CUE_RE.search(plain_body or ""))
+    is_subscription = bool(
+        list_unsub
+        or list_id
+        or precedence in ("bulk", "list")
+        or unsub_url
+        or has_body_cue
+    )
+    return is_subscription, unsub_url, unsub_mailto, one_click
+
+
+def message_to_raw_email(msg: Message, uid: str = "") -> RawEmail:
+    """Convert a parsed email.message.Message into a RawEmail object with subscription metadata."""
     subject = decode_mime_header(msg.get("Subject"))
     sender = decode_mime_header(msg.get("From"))
+    parsed_name, parsed_addr = parseaddr(sender)
+    sender_email = (parsed_addr or sender).strip().lower()
+    sender_name = parsed_name.strip() or sender_email or "Unknown Sender"
     received_at = format_email_date(msg.get("Date"))
-    body = extract_email_body(msg)
+
+    body, raw_html = _extract_bodies(msg)
+    is_sub, unsub_url, unsub_mailto, one_click = extract_subscription_metadata(
+        msg, plain_body=body, raw_html=raw_html
+    )
     return RawEmail(
         subject=subject or "(No Subject)",
         body=body,
         sender=sender or "unknown@sender",
         received_at=received_at,
+        uid=uid,
+        sender_email=sender_email,
+        sender_name=sender_name,
+        is_subscription=is_sub,
+        unsubscribe_url=unsub_url,
+        unsubscribe_mailto=unsub_mailto,
+        one_click_unsubscribe=one_click,
     )
 
 
@@ -215,6 +313,17 @@ def _open_imap_connection(
     return client
 
 
+def _parse_list_line(line: str) -> tuple[str, str]:
+    """Parse an IMAP LIST line into (flags_str, folder_name)."""
+    flags_match = re.match(r"^\(([^)]*)\)\s+", line.strip())
+    flags = flags_match.group(1) if flags_match else ""
+    name_match = re.search(r'"[^"]*"\s+"?([^"]+)"?$', line.strip())
+    if name_match:
+        return flags, name_match.group(1).strip('"')
+    parts = line.rsplit(" ", 1)
+    return flags, parts[-1].strip('"') if parts else "INBOX"
+
+
 def list_imap_folders(
     host: str,
     port: int,
@@ -231,19 +340,34 @@ def list_imap_folders(
         folders: list[str] = []
         for item in data:
             line = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
-            match = re.search(r'"[^"]*"\s+"?([^"]+)"?$', line.strip())
-            if match:
-                folders.append(match.group(1).strip('"'))
-            else:
-                parts = line.rsplit(" ", 1)
-                if parts:
-                    folders.append(parts[-1].strip('"'))
+            _, folder_name = _parse_list_line(line)
+            if folder_name:
+                folders.append(folder_name)
         return folders or ["INBOX"]
     finally:
         try:
             client.logout()
         except Exception:
             pass
+
+
+def detect_trash_folder(client: Any) -> str:
+    """Detect the server's Trash/Bin folder via IMAP \\Trash flag or standard names."""
+    status, data = client.list()
+    candidates: list[str] = []
+    if status == "OK" and data:
+        for item in data:
+            line = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
+            flags, folder_name = _parse_list_line(line)
+            if re.search(r"\\Trash\b", flags, re.IGNORECASE):
+                return folder_name
+            candidates.append(folder_name)
+
+    for preferred in ("[Gmail]/Bin", "[Gmail]/Trash", "Trash", "Deleted Items", "Deleted", "Bin"):
+        for existing in candidates:
+            if existing.lower() == preferred.lower():
+                return existing
+    return "[Gmail]/Trash"
 
 
 def _select_slice(msg_ids: list[bytes], limit: int, offset: int) -> list[bytes]:
@@ -260,11 +384,19 @@ def _select_slice(msg_ids: list[bytes], limit: int, offset: int) -> list[bytes]:
     return selected
 
 
+def _extract_uid_from_header(meta_bytes: bytes, fallback_uid: str) -> str:
+    """Extract UID number from an IMAP FETCH response header like b'12 (UID 4501 RFC822 {123}'."""
+    match = re.search(rb"\bUID\s+(\d+)\b", meta_bytes, re.IGNORECASE)
+    if match:
+        return match.group(1).decode("ascii")
+    return fallback_uid
+
+
 def fetch_emails_with_total(
     config: IMAPConfig,
     imap_cls: Any = imaplib.IMAP4_SSL,
 ) -> tuple[list[RawEmail], int]:
-    """Fetch matching emails (including old/read emails) and return (emails, total_matching_count)."""
+    """Fetch matching emails by UID in read-only mode and return (emails, total_matching_count)."""
     client = _open_imap_connection(
         config.host,
         config.port,
@@ -273,36 +405,42 @@ def fetch_emails_with_total(
         imap_cls=imap_cls,
     )
     try:
-        select_status, _ = client.select(config.folder, readonly=True)
+        select_status, _ = client.select(_quote_mailbox(config.folder), readonly=True)
         if select_status != "OK":
             raise RuntimeError(f"Could not open mailbox folder '{config.folder}'.")
 
         criteria = build_search_criteria(config)
-        search_status, data = client.search(None, *criteria)
+        search_status, data = client.uid("SEARCH", None, *criteria)
         if search_status != "OK" or not data or not data[0]:
             return [], 0
 
-        msg_ids = data[0].split()
-        total_matching = len(msg_ids)
-        target_ids = _select_slice(msg_ids, limit=max(1, config.limit), offset=max(0, config.offset))
+        msg_uids = data[0].split()
+        total_matching = len(msg_uids)
+        target_uids = _select_slice(msg_uids, limit=max(1, config.limit), offset=max(0, config.offset))
 
         emails: list[RawEmail] = []
-        # Fetch in chunks of 20 for faster retrieval of old mail batches, with per-ID fallback.
         chunk_size = 20
-        for idx in range(0, len(target_ids), chunk_size):
-            chunk = target_ids[idx : idx + chunk_size]
+        for idx in range(0, len(target_uids), chunk_size):
+            chunk = target_uids[idx : idx + chunk_size]
             if len(chunk) > 1:
                 try:
-                    # Request chunk in ascending ID order so server response reverses cleanly to newest-first.
                     ascending_chunk = list(reversed(chunk))
-                    id_set = b",".join(ascending_chunk)
-                    fetch_status, msg_data = client.fetch(id_set, "(RFC822)")
+                    uid_set = b",".join(ascending_chunk)
+                    fetch_status, msg_data = client.uid("FETCH", uid_set, "(RFC822)")
                     if fetch_status == "OK" and msg_data:
                         parsed_chunk: list[RawEmail] = []
+                        chunk_pos = 0
                         for response_part in msg_data:
                             if isinstance(response_part, tuple) and len(response_part) >= 2:
+                                fallback = (
+                                    ascending_chunk[chunk_pos].decode("ascii")
+                                    if chunk_pos < len(ascending_chunk)
+                                    else ""
+                                )
+                                uid_str = _extract_uid_from_header(response_part[0], fallback)
                                 parsed_msg = email.message_from_bytes(response_part[1])
-                                parsed_chunk.append(message_to_raw_email(parsed_msg))
+                                parsed_chunk.append(message_to_raw_email(parsed_msg, uid=uid_str))
+                                chunk_pos += 1
                         if len(parsed_chunk) == len(chunk):
                             parsed_chunk.reverse()
                             emails.extend(parsed_chunk)
@@ -310,19 +448,22 @@ def fetch_emails_with_total(
                 except Exception:
                     pass
 
-            for msg_id in chunk:
-                fetch_status, msg_data = client.fetch(msg_id, "(RFC822)")
+            for msg_uid in chunk:
+                uid_ascii = msg_uid.decode("ascii")
+                fetch_status, msg_data = client.uid("FETCH", msg_uid, "(RFC822)")
                 if fetch_status != "OK" or not msg_data:
                     continue
                 raw_bytes: bytes | None = None
+                resolved_uid = uid_ascii
                 for response_part in msg_data:
                     if isinstance(response_part, tuple) and len(response_part) >= 2:
+                        resolved_uid = _extract_uid_from_header(response_part[0], uid_ascii)
                         raw_bytes = response_part[1]
                         break
                 if raw_bytes is None:
                     continue
                 parsed_msg = email.message_from_bytes(raw_bytes)
-                emails.append(message_to_raw_email(parsed_msg))
+                emails.append(message_to_raw_email(parsed_msg, uid=resolved_uid))
 
         return emails, total_matching
     finally:
@@ -343,3 +484,130 @@ def fetch_emails_imap(
     """Fetch matching emails from an IMAP inbox in read-only mode (preserves unread flags)."""
     emails, _ = fetch_emails_with_total(config, imap_cls=imap_cls)
     return emails
+
+
+def fetch_sender_emails_imap(
+    config: IMAPConfig,
+    sender_email: str,
+    max_scan: int = 500,
+    imap_cls: Any = imaplib.IMAP4_SSL,
+) -> list[RawEmail]:
+    """Search and fetch all emails from a specific sender address in config.folder (read-only)."""
+    target_sender = sender_email.strip().lower()
+    if not target_sender:
+        return []
+
+    client = _open_imap_connection(
+        config.host,
+        config.port,
+        config.username,
+        config.password,
+        imap_cls=imap_cls,
+    )
+    try:
+        select_status, _ = client.select(_quote_mailbox(config.folder), readonly=True)
+        if select_status != "OK":
+            raise RuntimeError(f"Could not open mailbox folder '{config.folder}'.")
+
+        escaped = target_sender.replace('"', "")
+        search_status, data = client.uid("SEARCH", None, "FROM", f'"{escaped}"')
+        if search_status != "OK" or not data or not data[0]:
+            return []
+
+        msg_uids = data[0].split()[-max(1, max_scan) :]
+        emails: list[RawEmail] = []
+        chunk_size = 20
+        for idx in range(0, len(msg_uids), chunk_size):
+            chunk = msg_uids[idx : idx + chunk_size]
+            if len(chunk) > 1:
+                try:
+                    uid_set = b",".join(chunk)
+                    fetch_status, msg_data = client.uid("FETCH", uid_set, "(RFC822)")
+                    if fetch_status == "OK" and msg_data:
+                        parsed_chunk: list[RawEmail] = []
+                        chunk_pos = 0
+                        for response_part in msg_data:
+                            if isinstance(response_part, tuple) and len(response_part) >= 2:
+                                fallback = (
+                                    chunk[chunk_pos].decode("ascii") if chunk_pos < len(chunk) else ""
+                                )
+                                uid_str = _extract_uid_from_header(response_part[0], fallback)
+                                parsed_msg = email.message_from_bytes(response_part[1])
+                                parsed_chunk.append(message_to_raw_email(parsed_msg, uid=uid_str))
+                                chunk_pos += 1
+                        if len(parsed_chunk) == len(chunk):
+                            emails.extend(parsed_chunk)
+                            continue
+                except Exception:
+                    pass
+
+            for msg_uid in chunk:
+                uid_ascii = msg_uid.decode("ascii")
+                fetch_status, msg_data = client.uid("FETCH", msg_uid, "(RFC822)")
+                if fetch_status != "OK" or not msg_data:
+                    continue
+                for response_part in msg_data:
+                    if isinstance(response_part, tuple) and len(response_part) >= 2:
+                        uid_str = _extract_uid_from_header(response_part[0], uid_ascii)
+                        parsed_msg = email.message_from_bytes(response_part[1])
+                        emails.append(message_to_raw_email(parsed_msg, uid=uid_str))
+                        break
+        return emails
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+        try:
+            client.logout()
+        except Exception:
+            pass
+
+
+def move_uids_to_trash(
+    config: IMAPConfig,
+    uids: list[str],
+    imap_cls: Any = imaplib.IMAP4_SSL,
+) -> tuple[int, str]:
+    """Move specified IMAP message UIDs from config.folder into the account's Trash/Bin folder."""
+    clean_uids = [str(u).strip() for u in uids if str(u).strip().isdigit()]
+    if not clean_uids:
+        return 0, ""
+
+    client = _open_imap_connection(
+        config.host,
+        config.port,
+        config.username,
+        config.password,
+        imap_cls=imap_cls,
+    )
+    try:
+        trash_folder = detect_trash_folder(client)
+        select_status, _ = client.select(_quote_mailbox(config.folder), readonly=False)
+        if select_status != "OK":
+            raise RuntimeError(f"Could not open '{config.folder}' in read-write mode.")
+
+        # Skip COPY if already in Trash; just delete if user is running from Trash.
+        already_in_trash = config.folder.strip().lower() == trash_folder.strip().lower()
+        uid_set = ",".join(clean_uids)
+
+        if not already_in_trash:
+            copy_status, _ = client.uid("COPY", uid_set, _quote_mailbox(trash_folder))
+            if copy_status != "OK":
+                raise RuntimeError(f"Failed to copy messages to '{trash_folder}'.")
+
+        store_status, _ = client.uid("STORE", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
+        if store_status != "OK":
+            raise RuntimeError("Failed to mark moved messages for deletion.")
+
+        client.expunge()
+        return len(clean_uids), trash_folder
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+        try:
+            client.logout()
+        except Exception:
+            pass

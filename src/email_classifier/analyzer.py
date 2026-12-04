@@ -10,6 +10,7 @@ import pandas as pd
 from .data import RawEmail, parse_raw_email
 from .model import EmailClassifierModel
 from .priority import assign_priority
+from .subscriptions import is_otp_or_code_email
 from .summarizer import summarize_email
 
 
@@ -30,6 +31,11 @@ class EmailAnalysis:
     action_items: list[str]
     top_keywords: list[str]
     received_at: str = ""
+    uid: str = ""
+    sender_email: str = ""
+    is_subscription: bool = False
+    otp_protected: bool = False
+    otp_keywords: list[str] | None = None
 
     def to_flat_dict(self) -> dict[str, object]:
         """Convert to a flat dictionary suitable for tabular display and CSV export."""
@@ -38,6 +44,7 @@ class EmailAnalysis:
         data["priority_reasons"] = "; ".join(self.priority_reasons)
         data["action_items"] = " | ".join(self.action_items)
         data["top_keywords"] = ", ".join(self.top_keywords)
+        data["otp_keywords"] = ", ".join(self.otp_keywords or [])
         return data
 
 
@@ -53,6 +60,9 @@ class EmailAnalyzer:
         body: str,
         sender: str = "",
         received_at: str = "",
+        uid: str = "",
+        sender_email: str = "",
+        is_subscription: bool = False,
     ) -> EmailAnalysis:
         """Analyze a single structured email."""
         prediction = self.model.predict(subject=subject, body=body, sender=sender)
@@ -63,6 +73,7 @@ class EmailAnalyzer:
             body=body,
         )
         summary, action_items = summarize_email(subject=subject, body=body)
+        otp_protected, otp_keywords = is_otp_or_code_email(subject=subject, body=body)
 
         return EmailAnalysis(
             subject=subject.strip() or "(No Subject)",
@@ -78,6 +89,11 @@ class EmailAnalyzer:
             action_items=action_items,
             top_keywords=prediction.top_keywords,
             received_at=received_at.strip(),
+            uid=uid,
+            sender_email=sender_email.strip().lower(),
+            is_subscription=is_subscription,
+            otp_protected=otp_protected,
+            otp_keywords=otp_keywords,
         )
 
     def analyze_raw_text(self, raw_text: str) -> EmailAnalysis:
@@ -97,6 +113,9 @@ class EmailAnalyzer:
                 body=e.body,
                 sender=e.sender,
                 received_at=e.received_at,
+                uid=e.uid,
+                sender_email=e.sender_email,
+                is_subscription=e.is_subscription,
             )
             for e in emails
         ]

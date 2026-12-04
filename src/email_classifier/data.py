@@ -20,6 +20,13 @@ class RawEmail:
     sender: str = ""
     category: str = ""
     received_at: str = ""
+    uid: str = ""
+    sender_email: str = ""
+    sender_name: str = ""
+    is_subscription: bool = False
+    unsubscribe_url: str = ""
+    unsubscribe_mailto: str = ""
+    one_click_unsubscribe: bool = False
 
 
 def clean_text(text: str) -> str:

@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 venv/
 models/*.joblib
+models/*.json
 *.egg-info/
 dist/
 build/

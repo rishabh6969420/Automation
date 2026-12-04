@@ -1,10 +1,10 @@
-"""Streamlit Dashboard for the AI-Powered Email Classifier with Live & Historical IMAP Sync."""
+"""Streamlit Dashboard for the AI-Powered Email Classifier, Live IMAP Triage, and Subscription Auto-Trash."""
 
 from __future__ import annotations
 
 import imaplib
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -17,17 +17,25 @@ if str(SRC_DIR) not in sys.path:
 
 from email_classifier import (  # noqa: E402
     CATEGORIES,
-    IMAPConfig,
-    PROVIDER_PRESETS,
-    SAMPLE_EMAILS,
+    AutoTrashRuleStore,
     EmailAnalysis,
     EmailAnalyzer,
     EmailClassifierModel,
+    IMAPConfig,
+    PROVIDER_PRESETS,
+    SAMPLE_EMAILS,
+    attempt_one_click_unsubscribe,
     compute_date_bounds,
     fetch_emails_with_total,
+    fetch_sender_emails_imap,
     get_training_dataframe,
+    group_emails_by_sender,
+    is_otp_or_code_email,
     list_imap_folders,
+    move_uids_to_trash,
+    partition_emails_for_auto_trash,
 )
+from email_classifier.data import RawEmail  # noqa: E402
 from email_classifier.model import DEFAULT_MODEL_PATH  # noqa: E402
 from email_classifier.priority import PRIORITY_LEVELS  # noqa: E402
 
@@ -69,6 +77,11 @@ def get_analyzer() -> EmailAnalyzer:
     return EmailAnalyzer(model=model)
 
 
+def get_rule_store() -> AutoTrashRuleStore:
+    """Return the local auto-trash rule store."""
+    return AutoTrashRuleStore()
+
+
 def badge_html(label: str, color: str) -> str:
     """Render an inline pill badge."""
     return (
@@ -84,18 +97,24 @@ def render_analysis_card(item: EmailAnalysis, expanded: bool = True) -> None:
     prio_color = PRIORITY_COLORS.get(item.priority, "#374151")
 
     date_prefix = f"{item.received_at} · " if item.received_at else ""
+    otp_prefix = "[OTP/Code Protected] " if item.otp_protected else ""
     header = (
-        f"[{item.priority} · {item.priority_score}/100] "
+        f"{otp_prefix}[{item.priority} · {item.priority_score}/100] "
         f"[{item.category} · {item.confidence * 100:.0f}%] "
         f"{date_prefix}{item.subject}"
     )
     with st.expander(header, expanded=expanded):
-        st.markdown(
+        badges = (
             badge_html(f"Category: {item.category}", cat_color)
             + badge_html(f"Priority: {item.priority} ({item.priority_score}/100)", prio_color)
-            + badge_html(f"Confidence: {item.confidence * 100:.1f}%", "#1f2937"),
-            unsafe_allow_html=True,
+            + badge_html(f"Confidence: {item.confidence * 100:.1f}%", "#1f2937")
         )
+        if item.otp_protected:
+            badges += badge_html("OTP / Code Protected (Never Deleted)", "#047857")
+        if item.is_subscription:
+            badges += badge_html("Subscription / App Mail", "#7c3aed")
+        st.markdown(badges, unsafe_allow_html=True)
+
         meta_parts = [f"From: {item.sender}"]
         if item.received_at:
             meta_parts.append(f"Received: {item.received_at}")
@@ -113,6 +132,9 @@ def render_analysis_card(item: EmailAnalysis, expanded: bool = True) -> None:
         with col_left:
             st.markdown("**Priority Signals**")
             st.write(", ".join(item.priority_reasons))
+            if item.otp_protected and item.otp_keywords:
+                st.markdown("**Protected OTP/Code Match**")
+                st.write(", ".join(f"`{kw}`" for kw in item.otp_keywords))
             if item.top_keywords:
                 st.markdown("**Top TF-IDF Signals**")
                 st.write(", ".join(f"`{kw}`" for kw in item.top_keywords))
@@ -132,32 +154,87 @@ def render_analysis_card(item: EmailAnalysis, expanded: bool = True) -> None:
 
 def init_session_state() -> None:
     """Initialize Streamlit session state keys."""
-    if "analyzed_emails" not in st.session_state:
-        st.session_state.analyzed_emails = []
-    if "draft_subject" not in st.session_state:
-        st.session_state.draft_subject = ""
-    if "draft_sender" not in st.session_state:
-        st.session_state.draft_sender = ""
-    if "draft_body" not in st.session_state:
-        st.session_state.draft_body = ""
-    if "imap_config" not in st.session_state:
-        st.session_state.imap_config = None
-    if "imap_folders" not in st.session_state:
-        st.session_state.imap_folders = ["INBOX"]
-    if "imap_total_matching" not in st.session_state:
-        st.session_state.imap_total_matching = 0
-    if "imap_fetched_count" not in st.session_state:
-        st.session_state.imap_fetched_count = 0
+    defaults: dict[str, object] = {
+        "analyzed_emails": [],
+        "raw_emails": [],
+        "draft_subject": "",
+        "draft_sender": "",
+        "draft_body": "",
+        "imap_config": None,
+        "imap_folders": ["INBOX"],
+        "imap_total_matching": 0,
+        "imap_fetched_count": 0,
+        "auto_trash_enabled": True,
+        "auto_watch_enabled": False,
+        "auto_trash_log": [],
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
 
 
-def add_results(results: list[EmailAnalysis], replace: bool = False) -> None:
-    """Store analyzed emails in session state and sort by priority score descending."""
+def add_results(results: list[EmailAnalysis], raw_items: list[RawEmail] | None = None, replace: bool = False) -> None:
+    """Store analyzed and raw emails in session state and sort by priority score descending."""
     if replace:
         combined = list(results)
+        combined_raw = list(raw_items or [])
     else:
         combined = list(st.session_state.analyzed_emails) + list(results)
+        combined_raw = list(st.session_state.raw_emails) + list(raw_items or [])
     combined.sort(key=lambda r: (r.priority_score, r.confidence), reverse=True)
     st.session_state.analyzed_emails = combined
+    st.session_state.raw_emails = combined_raw
+
+
+def _append_trash_log(entry: dict[str, str]) -> None:
+    log: list[dict[str, str]] = st.session_state.auto_trash_log
+    log.insert(0, entry)
+    st.session_state.auto_trash_log = log[:100]
+
+
+def _apply_auto_trash(
+    config: IMAPConfig,
+    raw_emails: list[RawEmail],
+) -> tuple[list[RawEmail], int, int, str]:
+    """Move non-OTP emails from blocked/unsubscribed senders straight to Trash/Bin."""
+    blocked = get_rule_store().blocked_senders()
+    if not blocked or not st.session_state.auto_trash_enabled:
+        return raw_emails, 0, 0, ""
+
+    to_trash, protected_otp, normal_keep = partition_emails_for_auto_trash(raw_emails, blocked)
+    trashed_count = 0
+    trash_folder = ""
+
+    uids_to_trash = [m.uid for m in to_trash if m.uid]
+    if uids_to_trash:
+        trashed_count, trash_folder = move_uids_to_trash(config, uids_to_trash)
+        now_str = datetime.now().strftime("%H:%M:%S")
+        for m in to_trash:
+            _append_trash_log(
+                {
+                    "Time": now_str,
+                    "Action": f"Moved to {trash_folder}",
+                    "Sender": m.sender_email or m.sender,
+                    "Subject": m.subject,
+                    "Reason": "Unsubscribed / Auto-Trash Rule (no OTP/code keyword)",
+                }
+            )
+
+    if protected_otp:
+        now_str = datetime.now().strftime("%H:%M:%S")
+        for m, keywords in protected_otp:
+            _append_trash_log(
+                {
+                    "Time": now_str,
+                    "Action": "Kept Safe in Inbox",
+                    "Sender": m.sender_email or m.sender,
+                    "Subject": m.subject,
+                    "Reason": f"OTP/Code Protected ({', '.join(keywords)})",
+                }
+            )
+
+    remaining = normal_keep + [m for m, _ in protected_otp]
+    return remaining, trashed_count, len(protected_otp), trash_folder
 
 
 def sync_live_inbox(
@@ -165,7 +242,7 @@ def sync_live_inbox(
     config: IMAPConfig,
     replace: bool = True,
 ) -> tuple[bool, str]:
-    """Fetch current or historical emails via IMAP and classify/prioritize/summarize them."""
+    """Fetch current or historical emails via IMAP, apply auto-trash rules, and classify remaining."""
     try:
         raw_emails, total_matching = fetch_emails_with_total(config)
     except imaplib.IMAP4.error as exc:
@@ -181,20 +258,138 @@ def sync_live_inbox(
             st.session_state.imap_fetched_count = 0
         return True, f"Connected to `{config.folder}` — no matching emails found for the selected filters."
 
-    results = analyzer.analyze_batch(raw_emails)
-    add_results(results, replace=replace)
-    st.session_state.latest_result = results[0]
+    trashed_count = 0
+    protected_count = 0
+    trash_folder = ""
+    try:
+        remaining_raw, trashed_count, protected_count, trash_folder = _apply_auto_trash(config, raw_emails)
+    except Exception as exc:
+        remaining_raw = raw_emails
+        _append_trash_log(
+            {
+                "Time": datetime.now().strftime("%H:%M:%S"),
+                "Action": "Auto-Trash Warning",
+                "Sender": config.username,
+                "Subject": "Sync rule execution",
+                "Reason": str(exc),
+            }
+        )
+
+    results = analyzer.analyze_batch(remaining_raw) if remaining_raw else []
+    add_results(results, raw_items=remaining_raw, replace=replace)
+    if results:
+        st.session_state.latest_result = results[0]
+
     if replace:
-        st.session_state.imap_fetched_count = len(results)
+        st.session_state.imap_fetched_count = len(raw_emails)
     else:
         st.session_state.imap_fetched_count = min(
-            total_matching, st.session_state.imap_fetched_count + len(results)
+            total_matching, st.session_state.imap_fetched_count + len(raw_emails)
         )
-    return (
-        True,
+
+    parts = [
         f"Classified **{len(results)}** email(s) from `{config.folder}` "
-        f"({st.session_state.imap_fetched_count} of {total_matching} matching emails loaded).",
+        f"({st.session_state.imap_fetched_count} of {total_matching} matching loaded)."
+    ]
+    if trashed_count > 0:
+        parts.append(f"Auto-trashed **{trashed_count}** non-OTP email(s) to `{trash_folder}`.")
+    if protected_count > 0:
+        parts.append(f"Protected **{protected_count}** OTP/code email(s) from deletion.")
+    return True, " ".join(parts)
+
+
+def unsubscribe_and_trash_sender(
+    analyzer: EmailAnalyzer,
+    config: IMAPConfig | None,
+    sender_email: str,
+    sender_name: str,
+    unsubscribe_url: str,
+    one_click_supported: bool,
+    attempt_unsub: bool = True,
+) -> tuple[bool, str]:
+    """Unsubscribe (when supported), add auto-trash rule, and move all non-OTP emails to Trash."""
+    messages: list[str] = []
+    if attempt_unsub and unsubscribe_url:
+        if one_click_supported:
+            ok_unsub, unsub_msg = attempt_one_click_unsubscribe(unsubscribe_url)
+            messages.append(unsub_msg if ok_unsub else f"Unsubscribe note: {unsub_msg}")
+        else:
+            messages.append(
+                "Added auto-trash rule. If the sender requires webpage confirmation, click **Open Unsubscribe Page** too."
+            )
+
+    rule_store = get_rule_store()
+    rule_store.add_rule(
+        sender_email=sender_email,
+        sender_name=sender_name,
+        unsubscribe_url=unsubscribe_url,
     )
+
+    trashed_count = 0
+    protected_count = 0
+    trash_folder = ""
+
+    if config is not None:
+        try:
+            sender_mails = fetch_sender_emails_imap(config, sender_email)
+            to_trash: list[RawEmail] = []
+            protected: list[tuple[RawEmail, list[str]]] = []
+            for mail in sender_mails:
+                is_prot, matched = is_otp_or_code_email(mail.subject, mail.body)
+                if is_prot:
+                    protected.append((mail, matched))
+                elif mail.uid:
+                    to_trash.append(mail)
+
+            if to_trash:
+                trashed_count, trash_folder = move_uids_to_trash(config, [m.uid for m in to_trash])
+                now_str = datetime.now().strftime("%H:%M:%S")
+                for m in to_trash:
+                    _append_trash_log(
+                        {
+                            "Time": now_str,
+                            "Action": f"Moved to {trash_folder}",
+                            "Sender": sender_email,
+                            "Subject": m.subject,
+                            "Reason": "Unsubscribed & cleaned (non-OTP)",
+                        }
+                    )
+            protected_count = len(protected)
+            for m, kw in protected:
+                _append_trash_log(
+                    {
+                        "Time": datetime.now().strftime("%H:%M:%S"),
+                        "Action": "Kept Safe in Inbox",
+                        "Sender": sender_email,
+                        "Subject": m.subject,
+                        "Reason": f"OTP/Code Protected ({', '.join(kw)})",
+                    }
+                )
+        except Exception as exc:
+            return False, f"Saved auto-trash rule for `{sender_email}`, but IMAP trash cleanup failed: {exc}"
+
+    # Remove trashed items from active session view while keeping OTP-protected emails
+    target_addr = sender_email.strip().lower()
+    kept_raw: list[RawEmail] = []
+    for m in st.session_state.raw_emails:
+        addr = (m.sender_email or m.sender).strip().lower()
+        if addr == target_addr:
+            is_prot, _ = is_otp_or_code_email(m.subject, m.body)
+            if is_prot:
+                kept_raw.append(m)
+        else:
+            kept_raw.append(m)
+
+    st.session_state.raw_emails = kept_raw
+    st.session_state.analyzed_emails = analyzer.analyze_batch(kept_raw) if kept_raw else []
+
+    summary_msg = (
+        f"Rule saved for `{sender_email}` — moved **{trashed_count}** non-OTP email(s) to "
+        f"`{trash_folder or 'Trash'}` and protected **{protected_count}** OTP/code email(s)."
+    )
+    if messages:
+        summary_msg = f"{summary_msg} ({messages[0]})"
+    return True, summary_msg
 
 
 def render_connected_inbox_view(filtered: list[EmailAnalysis]) -> None:
@@ -214,7 +409,6 @@ def render_connected_inbox_view(filtered: list[EmailAnalysis]) -> None:
             f"(**{total_matching}** total matching emails in mailbox)."
         )
 
-    # Compact category breakdown metrics
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Total Shown", len(filtered))
     k2.metric("Important", sum(1 for r in filtered if r.category == "Important"))
@@ -257,6 +451,7 @@ def render_connected_inbox_view(filtered: list[EmailAnalysis]) -> None:
                 "Priority": r.priority,
                 "Score": r.priority_score,
                 "Category": r.category,
+                "OTP Safe": "Yes" if r.otp_protected else "",
                 "Conf (%)": round(r.confidence * 100, 1),
                 "Received": r.received_at,
                 "From": r.sender,
@@ -273,6 +468,32 @@ def render_connected_inbox_view(filtered: list[EmailAnalysis]) -> None:
         render_analysis_card(item, expanded=(idx == 0))
 
 
+@st.fragment(run_every=60)
+def live_auto_watch_poll() -> None:
+    """Periodically check newly arrived emails and auto-trash non-OTP blocked senders."""
+    cfg: IMAPConfig | None = st.session_state.get("imap_config")
+    if cfg is None or not st.session_state.get("auto_watch_enabled"):
+        return
+    analyzer = get_analyzer()
+    watch_cfg = IMAPConfig(
+        host=cfg.host,
+        port=cfg.port,
+        username=cfg.username,
+        password=cfg.password,
+        folder=cfg.folder,
+        unread_only=True,
+        limit=cfg.limit,
+        status_filter="UNSEEN",
+        offset=0,
+    )
+    ok, msg = sync_live_inbox(analyzer, watch_cfg, replace=False)
+    stamp = datetime.now().strftime("%H:%M:%S")
+    if ok:
+        st.caption(f"Auto-Watch ({stamp}): {msg}")
+    else:
+        st.caption(f"Auto-Watch ({stamp}) warning: {msg}")
+
+
 def main() -> None:
     st.set_page_config(
         page_title="AI-Powered Email Classifier",
@@ -281,11 +502,12 @@ def main() -> None:
     )
     init_session_state()
     analyzer = get_analyzer()
+    rule_store = get_rule_store()
 
     st.title("AI-Powered Email Classifier & Live Inbox Triage")
     st.caption(
-        "Connect your email inbox via read-only IMAP to classify new and old emails into Spam, Important, "
-        "Academic, or Personal, assign priority levels, and generate summaries."
+        "Connect your email inbox via IMAP to classify new & old emails, unsubscribe from apps/newsletters, "
+        "and automatically send non-OTP emails from unsubscribed senders straight to Trash."
     )
 
     # --- Sidebar ---
@@ -299,6 +521,17 @@ def main() -> None:
                 f"Server: {active_config.host} · Folder: {active_config.folder} · "
                 f"Loaded: {st.session_state.imap_fetched_count}/{st.session_state.imap_total_matching}"
             )
+            st.session_state.auto_trash_enabled = st.checkbox(
+                "Auto-Trash blocked senders on sync (keep OTP/code)",
+                value=st.session_state.auto_trash_enabled,
+            )
+            st.session_state.auto_watch_enabled = st.checkbox(
+                "Auto-Check new mail every 60s",
+                value=st.session_state.auto_watch_enabled,
+            )
+            if st.session_state.auto_watch_enabled:
+                live_auto_watch_poll()
+
             if st.button("Sync Latest Emails", type="primary", width="stretch"):
                 latest_cfg = IMAPConfig(
                     host=active_config.host,
@@ -347,6 +580,7 @@ def main() -> None:
                 st.session_state.imap_config = None
                 st.session_state.imap_total_matching = 0
                 st.session_state.imap_fetched_count = 0
+                st.session_state.auto_watch_enabled = False
                 st.rerun()
             st.divider()
 
@@ -368,6 +602,7 @@ def main() -> None:
         st.subheader("Quick Demo Actions")
         if st.button("Load Demo Inbox (8 Emails)", width="stretch"):
             demo_results = analyzer.analyze_batch(SAMPLE_EMAILS)
+            st.session_state.raw_emails = list(SAMPLE_EMAILS)
             st.session_state.analyzed_emails = demo_results
             st.session_state.latest_result = demo_results[0]
             st.session_state.imap_total_matching = 0
@@ -376,6 +611,7 @@ def main() -> None:
 
         if st.button("Clear Analyzed Inbox", width="stretch"):
             st.session_state.analyzed_emails = []
+            st.session_state.raw_emails = []
             st.session_state.imap_total_matching = 0
             st.session_state.imap_fetched_count = 0
             st.session_state.pop("latest_result", None)
@@ -400,9 +636,10 @@ def main() -> None:
         if r.category in selected_categories and r.priority in selected_priorities
     ]
 
-    tab_live, tab_analyze, tab_dashboard, tab_insights = st.tabs(
+    tab_live, tab_subs, tab_analyze, tab_dashboard, tab_insights = st.tabs(
         [
             "Connect Live Inbox",
+            "Subscriptions & Auto-Trash",
             "Manual & Batch Input",
             "Triage Dashboard",
             "Model & TF-IDF Insights",
@@ -444,7 +681,7 @@ def main() -> None:
             email_pass = st.text_input(
                 "App Password / Password",
                 type="password",
-                placeholder="16-character Google App Password (recommended)",
+                placeholder="16-character Google App Password (no spaces)",
             )
 
             f_col1, f_col2 = st.columns([2, 1])
@@ -481,7 +718,6 @@ def main() -> None:
                 start_d = d1.date_input("From Date", value=date.today() - timedelta(days=30))
                 end_d = d2.date_input("To Date", value=date.today())
                 since_date = start_d
-                # IMAP BEFORE is strictly < date; add 1 day so end_d is inclusive
                 before_date = end_d + timedelta(days=1)
             else:
                 since_date, before_date = compute_date_bounds(time_range)
@@ -542,10 +778,9 @@ def main() -> None:
             with st.expander("How to connect Gmail, Outlook, or Yahoo (Old + New Emails)"):
                 st.markdown(
                     """
-                    - **Old + Archived Emails**: Select **All Emails (Old + New)** (or **Read / Old Emails Only**) and pick **All Time** or a custom date range. In Gmail, click **Load Folders** and pick `[Gmail]/All Mail` to include archived mail.
-                    - **Gmail**: Enable 2-Step Verification on your Google Account, then create a **16-character App Password** under *Security → App passwords* and paste it above (`imap.gmail.com`, port `993`).
-                    - **Outlook / Office 365**: Use `outlook.office365.com`, port `993`.
-                    - **Unread Safety**: Folders open with `readonly=True`, so unread emails stay unread in your mailbox.
+                    - **Gmail**: Enable 2-Step Verification, create a **16-character App Password** under *Security → App passwords*, and paste it **without spaces**.
+                    - **Old + Archived Emails**: Select **All Emails (Old + New)** + **All Time**; use **Load Folders** and pick `[Gmail]/All Mail` for archived messages.
+                    - **Auto-Trash Safety**: Normal browsing uses `readonly=True`. Emails are only moved to Trash/Bin when you unsubscribe/block a sender, and any email containing `otp`, `code`, `2fa`, `passcode`, or verification terms is **always kept safe**.
                     """
                 )
 
@@ -553,7 +788,157 @@ def main() -> None:
             st.subheader("Classified Inbox (Live Web View)")
             render_connected_inbox_view(sidebar_filtered)
 
-    # --- Tab 2: Manual Single & Batch Email Input ---
+    # --- Tab 2: Subscriptions & Auto-Trash ---
+    with tab_subs:
+        st.subheader("Subscribed Apps & Newsletters Manager")
+        st.write(
+            "View apps, newsletters, and services you are subscribed to. Unsubscribe and move all of their emails "
+            "straight to **Trash/Bin**, while **protecting any email with `otp`, `code`, `passcode`, or `2FA` keywords**."
+        )
+
+        col_subs_main, col_subs_rules = st.columns([1.35, 1], gap="large")
+
+        with col_subs_main:
+            raw_list: list[RawEmail] = st.session_state.raw_emails
+            show_scope = st.radio(
+                "Sender Scope",
+                options=["Detected Subscriptions & Apps Only", "All Loaded Senders"],
+                horizontal=True,
+            )
+            subs_only = show_scope == "Detected Subscriptions & Apps Only"
+            groups = group_emails_by_sender(raw_list, subscriptions_only=subs_only)
+
+            if not raw_list:
+                st.info(
+                    "Connect and fetch emails in **Connect Live Inbox** first so we can detect your subscriptions."
+                )
+            elif not groups:
+                st.info(
+                    "No `List-Unsubscribe` subscription emails found in the currently loaded batch. "
+                    "Switch to **All Loaded Senders** above or load older emails from `[Gmail]/All Mail`."
+                )
+            else:
+                st.caption(f"Found **{len(groups)}** sender(s) in {len(raw_list)} loaded email(s).")
+                blocked_set = rule_store.blocked_senders()
+
+                for idx, grp in enumerate(groups):
+                    is_blocked = grp.sender_email in blocked_set
+                    status_tag = " [AUTO-TRASH ACTIVE]" if is_blocked else ""
+                    title = (
+                        f"{grp.sender_name} ({grp.sender_email}) — "
+                        f"{grp.total_count} email(s) · {grp.trashable_count} trashable · "
+                        f"{grp.protected_count} OTP/code safe{status_tag}"
+                    )
+                    with st.expander(title, expanded=(idx < 3)):
+                        b_html = (
+                            badge_html(f"Total: {grp.total_count}", "#1f2937")
+                            + badge_html(f"Will Trash: {grp.trashable_count}", "#dc2626")
+                            + badge_html(f"OTP/Code Protected: {grp.protected_count}", "#047857")
+                        )
+                        if grp.one_click_unsubscribe:
+                            b_html += badge_html("1-Click Unsubscribe Supported", "#7c3aed")
+                        st.markdown(b_html, unsafe_allow_html=True)
+
+                        st.markdown("**Sample Subjects**")
+                        for subj in grp.sample_subjects:
+                            st.markdown(f"- {subj}")
+
+                        if grp.protected_subjects:
+                            st.success(
+                                f"Protected OTP/Code emails (will NOT be deleted): "
+                                + "; ".join(grp.protected_subjects[:3])
+                            )
+
+                        btn_cols = st.columns([1, 1.3])
+                        if grp.unsubscribe_url:
+                            btn_cols[0].link_button(
+                                "Open Unsubscribe Page",
+                                grp.unsubscribe_url,
+                                width="stretch",
+                            )
+                        elif grp.unsubscribe_mailto:
+                            btn_cols[0].caption(f"Mailto Unsub: `{grp.unsubscribe_mailto}`")
+                        else:
+                            btn_cols[0].caption("No unsubscribe link in headers")
+
+                        action_label = (
+                            "Unsubscribe & Trash All Non-OTP Mails"
+                            if (grp.unsubscribe_url or grp.is_subscription)
+                            else "Block Sender & Trash Non-OTP Mails"
+                        )
+                        if btn_cols[1].button(
+                            action_label,
+                            key=f"unsub_trash_{idx}_{grp.sender_email}",
+                            type="primary",
+                            width="stretch",
+                        ):
+                            with st.spinner(f"Unsubscribing and cleaning non-OTP emails from {grp.sender_email}..."):
+                                ok, msg = unsubscribe_and_trash_sender(
+                                    analyzer=analyzer,
+                                    config=active_config,
+                                    sender_email=grp.sender_email,
+                                    sender_name=grp.sender_name,
+                                    unsubscribe_url=grp.unsubscribe_url,
+                                    one_click_supported=grp.one_click_unsubscribe,
+                                    attempt_unsub=bool(grp.unsubscribe_url),
+                                )
+                            if ok:
+                                st.success(msg)
+                                st.rerun()
+                            else:
+                                st.error(msg)
+
+        with col_subs_rules:
+            st.subheader("Auto-Trash Rules (Except OTP / Code)")
+            st.info(
+                "Protected keywords (never deleted): `otp`, `one-time password`, `verification code`, "
+                "`security code`, `passcode`, `2fa`, `mfa`, `pin code`, `code`, `verify your account`."
+            )
+
+            with st.form("manual_block_sender_form"):
+                manual_sender = st.text_input(
+                    "Add sender to Auto-Trash manually",
+                    placeholder="newsletter@example.com",
+                )
+                manual_add = st.form_submit_button("Add Rule & Trash Non-OTP Mails")
+            if manual_add:
+                if not manual_sender.strip() or "@" not in manual_sender:
+                    st.warning("Enter a valid sender email address.")
+                else:
+                    ok, msg = unsubscribe_and_trash_sender(
+                        analyzer=analyzer,
+                        config=active_config,
+                        sender_email=manual_sender.strip(),
+                        sender_name=manual_sender.strip(),
+                        unsubscribe_url="",
+                        one_click_supported=False,
+                        attempt_unsub=False,
+                    )
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+            rules = rule_store.list_rules()
+            if not rules:
+                st.caption("No auto-trash rules configured yet.")
+            else:
+                st.markdown(f"**Active Blocked / Unsubscribed Senders ({len(rules)})**")
+                for r_idx, rule in enumerate(rules):
+                    rc1, rc2 = st.columns([3, 1])
+                    rc1.markdown(f"**{rule.sender_email}**  \n_{rule.status}_ · Added {rule.added_at}")
+                    if rc2.button("Remove", key=f"rm_rule_{r_idx}_{rule.sender_email}"):
+                        rule_store.remove_rule(rule.sender_email)
+                        st.rerun()
+
+            if st.session_state.auto_trash_log:
+                st.divider()
+                st.markdown("**Recent Auto-Trash & OTP Protection Log**")
+                log_df = pd.DataFrame(st.session_state.auto_trash_log)
+                st.dataframe(log_df, hide_index=True, width="stretch")
+
+    # --- Tab 3: Manual Single & Batch Email Input ---
     with tab_analyze:
         col_input, col_preview = st.columns([1.1, 1], gap="large")
 
@@ -600,7 +985,10 @@ def main() -> None:
                         st.warning("Please enter at least a subject or email body.")
                     else:
                         result = analyzer.analyze_email(subject=subject, body=body, sender=sender)
-                        add_results([result])
+                        add_results(
+                            [result],
+                            raw_items=[RawEmail(subject=subject, body=body, sender=sender)],
+                        )
                         st.session_state.latest_result = result
                         st.success(
                             f"Classified as **{result.category}** ({result.confidence * 100:.1f}%) "
@@ -669,7 +1057,7 @@ def main() -> None:
             else:
                 render_analysis_card(latest, expanded=True)
 
-    # --- Tab 3: Triage Dashboard ---
+    # --- Tab 4: Triage Dashboard ---
     with tab_dashboard:
         all_results: list[EmailAnalysis] = st.session_state.analyzed_emails
         if not all_results:
@@ -762,7 +1150,7 @@ def main() -> None:
             else:
                 st.warning("No emails match the current sidebar filters.")
 
-    # --- Tab 4: Model & TF-IDF Insights ---
+    # --- Tab 5: Model & TF-IDF Insights ---
     with tab_insights:
         train_df = get_training_dataframe()
         st.subheader("Training Corpus Overview")

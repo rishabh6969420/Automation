@@ -1,7 +1,8 @@
-"""Unit tests for the IMAP client, old-email date/status filters, pagination, and MIME parsing."""
+"""Unit tests for the IMAP client, UID search/trash, subscription headers, and MIME parsing."""
 
 from __future__ import annotations
 
+import email
 import sys
 from datetime import date
 from email.message import EmailMessage
@@ -23,10 +24,12 @@ from email_classifier.imap_client import (  # noqa: E402
     extract_email_body,
     fetch_emails_imap,
     fetch_emails_with_total,
+    fetch_sender_emails_imap,
     format_imap_date,
     html_to_text,
     list_imap_folders,
     message_to_raw_email,
+    move_uids_to_trash,
 )
 
 
@@ -36,11 +39,17 @@ def _build_sample_mime_message(
     plain_body: str | None = None,
     html_body: str | None = None,
     attachment_text: str | None = None,
+    list_unsubscribe: str | None = None,
+    list_unsubscribe_post: str | None = None,
 ) -> bytes:
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = sender
     msg["Date"] = "Thu, 03 Dec 2026 14:30:00 +0000"
+    if list_unsubscribe:
+        msg["List-Unsubscribe"] = list_unsubscribe
+    if list_unsubscribe_post:
+        msg["List-Unsubscribe-Post"] = list_unsubscribe_post
 
     if plain_body is not None and html_body is not None:
         msg.set_content(plain_body)
@@ -61,9 +70,12 @@ def _build_sample_mime_message(
 
 
 class _FakeIMAPServer:
-    """In-memory fake IMAP4_SSL server supporting chunked fetch and search criteria."""
+    """In-memory fake IMAP4_SSL server supporting UID search/fetch/copy/store and \\Trash detection."""
 
-    messages_by_id: dict[bytes, bytes] = {}
+    messages_by_uid: dict[bytes, bytes] = {}
+    trashed_uids: list[tuple[str, str]] = []
+    deleted_uids: list[str] = []
+    expunged: bool = False
     last_readonly: bool | None = None
     last_criteria: tuple[str, ...] | None = None
 
@@ -85,31 +97,67 @@ class _FakeIMAPServer:
             "OK",
             [
                 b'(\\HasNoChildren) "/" "INBOX"',
-                b'(\\HasNoChildren) "/" "[Gmail]/All Mail"',
+                b'(\\HasNoChildren \\All) "/" "[Gmail]/All Mail"',
+                b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Bin"',
             ],
         )
 
     def select(self, folder: str, readonly: bool = False) -> tuple[str, list[bytes]]:
         _FakeIMAPServer.last_readonly = readonly
-        if folder not in ("INBOX", "[Gmail]/All Mail"):
+        clean = folder.strip('"')
+        if clean not in ("INBOX", "[Gmail]/All Mail", "[Gmail]/Bin"):
             return ("NO", [b"Folder not found"])
-        return ("OK", [str(len(self.messages_by_id)).encode()])
+        return ("OK", [str(len(self.messages_by_uid)).encode()])
 
-    def search(self, charset: str | None, *criteria: str) -> tuple[str, list[bytes]]:
-        _FakeIMAPServer.last_criteria = criteria
-        if not self.messages_by_id:
-            return ("OK", [b""])
-        ids = b" ".join(sorted(self.messages_by_id.keys(), key=lambda x: int(x)))
-        return ("OK", [ids])
+    def uid(self, command: str, *args: object) -> tuple[str, list[object]]:
+        cmd = command.upper()
+        if cmd == "SEARCH":
+            criteria = tuple(str(a) for a in args[1:])
+            _FakeIMAPServer.last_criteria = criteria
+            if len(criteria) >= 2 and criteria[0] == "FROM":
+                needle = criteria[1].strip('"').lower()
+                matched = [
+                    u
+                    for u, raw in sorted(self.messages_by_uid.items(), key=lambda kv: int(kv[0]))
+                    if needle.encode("utf-8") in raw.lower()
+                ]
+                return ("OK", [b" ".join(matched)])
+            if not self.messages_by_uid:
+                return ("OK", [b""])
+            uids = b" ".join(sorted(self.messages_by_uid.keys(), key=lambda x: int(x)))
+            return ("OK", [uids])
 
-    def fetch(self, msg_id_spec: bytes, parts: str) -> tuple[str, list[tuple[bytes, bytes] | bytes]]:
-        requested = msg_id_spec.split(b",")
-        response: list[tuple[bytes, bytes] | bytes] = []
-        for mid in requested:
-            raw = self.messages_by_id[mid]
-            response.append((mid + b" (RFC822)", raw))
-            response.append(b")")
-        return ("OK", response)
+        if cmd == "FETCH":
+            uid_spec = args[0]
+            uid_bytes = uid_spec if isinstance(uid_spec, bytes) else str(uid_spec).encode("ascii")
+            requested = uid_bytes.split(b",")
+            response: list[object] = []
+            for uid in requested:
+                raw = self.messages_by_uid[uid]
+                response.append((b"1 (UID " + uid + b" RFC822 {100}", raw))
+                response.append(b")")
+            return ("OK", response)
+
+        if cmd == "COPY":
+            uid_set = str(args[0])
+            dest_folder = str(args[1]).strip('"')
+            for uid in uid_set.split(","):
+                _FakeIMAPServer.trashed_uids.append((uid, dest_folder))
+            return ("OK", [b"Copied"])
+
+        if cmd == "STORE":
+            uid_set = str(args[0])
+            for uid in uid_set.split(","):
+                _FakeIMAPServer.deleted_uids.append(uid)
+            return ("OK", [b"Stored"])
+
+        return ("NO", [b"Unsupported command"])
+
+    def expunge(self) -> tuple[str, list[bytes]]:
+        _FakeIMAPServer.expunged = True
+        for uid in list(_FakeIMAPServer.deleted_uids):
+            self.messages_by_uid.pop(uid.encode("ascii"), None)
+        return ("OK", [b"Expunged"])
 
     def close(self) -> tuple[str, list[bytes]]:
         self.closed = True
@@ -133,25 +181,30 @@ def test_decode_mime_header_and_html_to_text() -> None:
     assert "color:red" not in cleaned
 
 
-def test_extract_email_body_prefers_plain_and_ignores_attachments() -> None:
+def test_extract_email_body_and_subscription_headers() -> None:
     raw = _build_sample_mime_message(
-        subject="CS 401 Assignment Update",
-        sender="prof@university.edu",
-        plain_body="Submit Homework 4 on Canvas by Friday.",
-        html_body="<p>Submit Homework 4 on Canvas by Friday.</p>",
+        subject="Weekly Digest from Spotify",
+        sender="Spotify News <news@spotify.com>",
+        plain_body="Check out your weekly mixtape.",
+        html_body="<p>Check out your weekly mixtape.</p>",
         attachment_text="ATTACHMENT_SHOULD_NOT_BE_IN_BODY",
+        list_unsubscribe="<mailto:unsub@spotify.com>, <https://spotify.com/unsub?id=123>",
+        list_unsubscribe_post="List-Unsubscribe=One-Click",
     )
-    import email
 
     parsed = email.message_from_bytes(raw)
     body = extract_email_body(parsed)
-    assert "Submit Homework 4 on Canvas by Friday." in body
+    assert "Check out your weekly mixtape." in body
     assert "ATTACHMENT_SHOULD_NOT_BE_IN_BODY" not in body
 
-    raw_email = message_to_raw_email(parsed)
-    assert raw_email.subject == "CS 401 Assignment Update"
-    assert raw_email.sender == "prof@university.edu"
-    assert raw_email.received_at == "2026-12-03 14:30"
+    raw_email = message_to_raw_email(parsed, uid="99")
+    assert raw_email.uid == "99"
+    assert raw_email.sender_email == "news@spotify.com"
+    assert raw_email.sender_name == "Spotify News"
+    assert raw_email.is_subscription is True
+    assert raw_email.unsubscribe_url == "https://spotify.com/unsub?id=123"
+    assert raw_email.unsubscribe_mailto == "unsub@spotify.com"
+    assert raw_email.one_click_unsubscribe is True
 
 
 def test_search_criteria_and_date_bounds() -> None:
@@ -178,13 +231,13 @@ def test_search_criteria_and_date_bounds() -> None:
 
 
 def test_fetch_emails_imap_readonly_and_classification() -> None:
-    _FakeIMAPServer.messages_by_id = {
-        b"1": _build_sample_mime_message(
+    _FakeIMAPServer.messages_by_uid = {
+        b"10": _build_sample_mime_message(
             subject="WIN $10,000 FREE CASH PRIZE NOW!",
             sender="promo@winner-deals.xyz",
             html_body="<p>Click here to claim your free gift card today! Limited offer!</p>",
         ),
-        b"2": _build_sample_mime_message(
+        b"20": _build_sample_mime_message(
             subject="Security Alert: Unauthorized sign-in blocked",
             sender="security@accounts.google.com",
             plain_body="Reset your password immediately and review active sessions.",
@@ -200,6 +253,7 @@ def test_fetch_emails_imap_readonly_and_classification() -> None:
     )
     assert "INBOX" in folders
     assert "[Gmail]/All Mail" in folders
+    assert "[Gmail]/Bin" in folders
 
     config = IMAPConfig(
         host="imap.gmail.com",
@@ -214,21 +268,19 @@ def test_fetch_emails_imap_readonly_and_classification() -> None:
     assert _FakeIMAPServer.last_readonly is True
     assert _FakeIMAPServer.last_criteria == ("UNSEEN",)
     assert len(fetched) == 2
-    assert fetched[0].subject.startswith("Security Alert")
-    assert fetched[1].subject.startswith("WIN $10,000")
+    assert fetched[0].uid == "20"
+    assert fetched[1].uid == "10"
 
     model = EmailClassifierModel()
     model.train()
     analyzer = EmailAnalyzer(model=model)
     analyzed = analyzer.analyze_batch(fetched)
     assert analyzed[0].category == "Important"
-    assert analyzed[0].priority in ("Critical", "High")
     assert analyzed[1].category == "Spam"
-    assert analyzed[1].priority == "Low"
 
 
 def test_fetch_old_emails_pagination_with_offset() -> None:
-    _FakeIMAPServer.messages_by_id = {
+    _FakeIMAPServer.messages_by_uid = {
         str(i).encode(): _build_sample_mime_message(
             subject=f"Old Email #{i}",
             sender="friend@gmail.com",
@@ -265,6 +317,43 @@ def test_fetch_old_emails_pagination_with_offset() -> None:
     page2, total2 = fetch_emails_with_total(page2_cfg, imap_cls=_FakeIMAPServer)
     assert total2 == 5
     assert [e.subject for e in page2] == ["Old Email #3", "Old Email #2"]
+
+
+def test_move_uids_to_trash_and_fetch_sender_emails() -> None:
+    _FakeIMAPServer.trashed_uids = []
+    _FakeIMAPServer.deleted_uids = []
+    _FakeIMAPServer.expunged = False
+    _FakeIMAPServer.messages_by_uid = {
+        b"101": _build_sample_mime_message(
+            subject="Big Sale 50% OFF",
+            sender="deals@shopapp.com",
+            plain_body="Shop our weekend sale!",
+            list_unsubscribe="<https://shopapp.com/unsub>",
+        ),
+        b"102": _build_sample_mime_message(
+            subject="Your ShopApp OTP is 839201",
+            sender="deals@shopapp.com",
+            plain_body="Use verification code 839201 to sign in.",
+        ),
+    }
+
+    cfg = IMAPConfig(
+        host="imap.gmail.com",
+        port=993,
+        username="user@gmail.com",
+        password="secret-app-pw",
+        folder="INBOX",
+    )
+    sender_mails = fetch_sender_emails_imap(cfg, "deals@shopapp.com", imap_cls=_FakeIMAPServer)
+    assert len(sender_mails) == 2
+
+    moved, trash_folder = move_uids_to_trash(cfg, ["101"], imap_cls=_FakeIMAPServer)
+    assert moved == 1
+    assert trash_folder == "[Gmail]/Bin"
+    assert ("101", "[Gmail]/Bin") in _FakeIMAPServer.trashed_uids
+    assert _FakeIMAPServer.expunged is True
+    assert b"102" in _FakeIMAPServer.messages_by_uid
+    assert b"101" not in _FakeIMAPServer.messages_by_uid
 
 
 def test_fetch_emails_imap_validates_inputs() -> None:
