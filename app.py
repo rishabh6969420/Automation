@@ -72,7 +72,6 @@ TIME_RANGE_OPTIONS = [
 NAV_VIEWS = [
     "Connect Live Inbox",
     "Subscriptions & Auto-Trash",
-    "Manual & Batch Input",
     "Triage Dashboard",
     "Model & TF-IDF Insights",
 ]
@@ -188,9 +187,6 @@ def init_session_state() -> None:
         "live_quick_cat": "All",
         "analyzed_emails": [],
         "raw_emails": [],
-        "draft_subject": "",
-        "draft_sender": "",
-        "draft_body": "",
         "imap_config": None,
         "imap_folders": ["INBOX"],
         "imap_total_matching": 0,
@@ -708,6 +704,9 @@ def main() -> None:
         if r.category in selected_categories and r.priority in selected_priorities
     ]
 
+    if st.session_state.active_view not in NAV_VIEWS:
+        st.session_state.active_view = "Connect Live Inbox"
+
     # Persistent top navigation bar (keeps active page across button reruns)
     nav_cols = st.columns(len(NAV_VIEWS))
     for idx, view_name in enumerate(NAV_VIEWS):
@@ -1013,135 +1012,13 @@ def main() -> None:
                 log_df = pd.DataFrame(st.session_state.auto_trash_log)
                 st.dataframe(log_df, hide_index=True, width="stretch")
 
-    # --- View 3: Manual Single & Batch Email Input ---
-    elif active_view == "Manual & Batch Input":
-        col_input, col_preview = st.columns([1.1, 1], gap="large")
-
-        with col_input:
-            st.subheader("Single Email Input")
-            st.write("Prefill a quick sample or enter an email manually:")
-            sample_cols = st.columns(4)
-            sample_by_cat = {e.category: e for e in SAMPLE_EMAILS}
-            for idx, cat in enumerate(CATEGORIES):
-                if sample_cols[idx].button(cat, key=f"fill_{cat}", width="stretch"):
-                    sample = sample_by_cat[cat]
-                    st.session_state.draft_subject = sample.subject
-                    st.session_state.draft_sender = sample.sender
-                    st.session_state.draft_body = sample.body
-                    st.rerun()
-
-            input_mode = st.radio(
-                "Input Format",
-                options=["Structured Fields", "Paste Raw Email (Headers + Body)"],
-                horizontal=True,
-            )
-
-            if input_mode == "Structured Fields":
-                with st.form("single_email_form"):
-                    subject = st.text_input(
-                        "Subject",
-                        value=st.session_state.draft_subject,
-                        placeholder="e.g., Action Required: Midterm Exam Schedule Update",
-                    )
-                    sender = st.text_input(
-                        "Sender (optional)",
-                        value=st.session_state.draft_sender,
-                        placeholder="e.g., prof.smith@university.edu",
-                    )
-                    body = st.text_area(
-                        "Email Body",
-                        value=st.session_state.draft_body,
-                        height=200,
-                        placeholder="Paste the email message content here...",
-                    )
-                    submitted = st.form_submit_button("Classify & Summarize", type="primary")
-
-                if submitted:
-                    if not subject.strip() and not body.strip():
-                        st.warning("Please enter at least a subject or email body.")
-                    else:
-                        result = analyzer.analyze_email(subject=subject, body=body, sender=sender)
-                        add_results(
-                            [result],
-                            raw_items=[RawEmail(subject=subject, body=body, sender=sender)],
-                        )
-                        st.session_state.latest_result = result
-                        st.success(
-                            f"Classified as **{result.category}** ({result.confidence * 100:.1f}%) "
-                            f"with **{result.priority}** priority."
-                        )
-            else:
-                with st.form("raw_email_form"):
-                    raw_text = st.text_area(
-                        "Raw Email Text",
-                        height=260,
-                        placeholder=(
-                            "From: alerts@bank.com\n"
-                            "Subject: Urgent Security Alert\n\n"
-                            "We detected an unrecognized sign-in..."
-                        ),
-                    )
-                    submitted_raw = st.form_submit_button("Parse & Classify", type="primary")
-
-                if submitted_raw:
-                    if not raw_text.strip():
-                        st.warning("Please paste raw email text first.")
-                    else:
-                        result = analyzer.analyze_raw_text(raw_text)
-                        add_results([result])
-                        st.session_state.latest_result = result
-                        st.success(
-                            f"Classified as **{result.category}** ({result.confidence * 100:.1f}%) "
-                            f"with **{result.priority}** priority."
-                        )
-
-            st.divider()
-            st.subheader("Batch Upload (.csv or .txt/.eml)")
-            uploaded_files = st.file_uploader(
-                "Upload a CSV (columns: `subject`, `body`, optional `sender`) or multiple `.txt`/`.eml` files",
-                type=["csv", "txt", "eml"],
-                accept_multiple_files=True,
-            )
-            if uploaded_files and st.button("Process Uploaded Files", width="stretch"):
-                batch_results: list[EmailAnalysis] = []
-                for uploaded in uploaded_files:
-                    if uploaded.name.lower().endswith(".csv"):
-                        try:
-                            csv_df = pd.read_csv(uploaded)
-                            batch_results.extend(analyzer.analyze_dataframe(csv_df))
-                        except Exception as exc:
-                            st.error(f"Could not parse `{uploaded.name}`: {exc}")
-                    else:
-                        raw_content = uploaded.getvalue().decode("utf-8", errors="replace")
-                        batch_results.append(analyzer.analyze_raw_text(raw_content))
-
-                if batch_results:
-                    add_results(batch_results)
-                    st.session_state.latest_result = batch_results[0]
-                    st.success(
-                        f"Analyzed {len(batch_results)} uploaded email(s). Check the Triage Dashboard view!"
-                    )
-
-        with col_preview:
-            st.subheader("Latest Classification Result")
-            latest: EmailAnalysis | None = st.session_state.get("latest_result")
-            if latest is None and st.session_state.analyzed_emails:
-                latest = st.session_state.analyzed_emails[0]
-            if latest is None:
-                st.info(
-                    "Submit an email on the left, connect your live inbox, or click "
-                    "**Load Demo Inbox (8 Emails)** in the sidebar."
-                )
-            else:
-                render_analysis_card(latest, expanded=True)
-
-    # --- View 4: Triage Dashboard ---
+    # --- View 3: Triage Dashboard ---
     elif active_view == "Triage Dashboard":
         all_results: list[EmailAnalysis] = st.session_state.analyzed_emails
         if not all_results:
             st.info(
-                "No emails analyzed yet. Connect your inbox in **Connect Live Inbox**, submit an email in "
-                "**Manual & Batch Input**, or click **Load Demo Inbox (8 Emails)** in the sidebar."
+                "No emails analyzed yet. Connect your inbox in **Connect Live Inbox** "
+                "or click **Load Demo Inbox (8 Emails)** in the sidebar."
             )
         else:
             k1, k2, k3, k4 = st.columns(4)
